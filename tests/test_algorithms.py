@@ -1,63 +1,86 @@
-"""Comprehensive algorithm tests for ResQFlow 2.0."""
+"""Pure algorithm tests using explicit fixture graphs & catalogs (zero hardcoded global city)."""
 
 from __future__ import annotations
 
 import unittest
 
-from dijkstra_engine import compare_dijkstra_vs_astar, find_shortest_path, rank_volunteers_by_distance
-from graph_engine import CITY_GRAPH
+from dijkstra_engine import compare_dijkstra_vs_astar
+from graph_engine import CityGraph
 from optimisation_engine import get_supplies_allocation, knapsack_optimize
 from priority_engine import DisasterPriorityQueue
-from unionfind_engine import UnionFind, build_connectivity_map, kruskal_mst
+from unionfind_engine import build_connectivity_map, kruskal_mst
+
+FIXTURE_LOCS = {
+    "A": {"lat": 30.3254, "lon": 78.0439},
+    "B": {"lat": 30.3158, "lon": 78.0322},
+    "C": {"lat": 30.3397, "lon": 78.0680},
+    "D": {"lat": 30.3512, "lon": 78.0735},
+    "E": {"lat": 30.3780, "lon": 78.1120},
+    "F": {"lat": 30.3630, "lon": 78.0840},
+}
+FIXTURE_EDGES = [
+    ("A", "B", 3.2), ("A", "C", 3.8), ("B", "C", 5.0),
+    ("C", "D", 3.3), ("C", "F", 5.1), ("D", "E", 5.8),
+    ("D", "F", 3.9), ("E", "F", 4.2),
+    # Intentional reversed duplicate to verify deduplication:
+    ("F", "E", 4.2),
+]
+FIXTURE_SKILLS = {
+    "NDRF": {"value": 10, "cost": 5},
+    "Medical": {"value": 9, "cost": 4},
+    "Rescue": {"value": 8, "cost": 3},
+    "Logistics": {"value": 6, "cost": 2},
+    "Firefighting": {"value": 9, "cost": 4},
+    "Comms": {"value": 6, "cost": 3},
+}
+FIXTURE_SUPPLIES = {
+    "Water": {"value": 9, "weight": 5},
+    "First Aid": {"value": 8, "weight": 2},
+    "Oxygen": {"value": 10, "weight": 6},
+    "Ropes": {"value": 5, "weight": 2},
+}
 
 
 class TestResQFlowAlgorithms(unittest.TestCase):
+    def setUp(self):
+        self.graph = CityGraph(FIXTURE_LOCS, FIXTURE_EDGES)
+
     def test_graph_deduplicated(self):
-        edges = CITY_GRAPH.get_unique_edges()
+        edges = self.graph.get_unique_edges()
         pairs = {(min(e["from"], e["to"]), max(e["from"], e["to"])) for e in edges}
         self.assertEqual(len(edges), len(pairs))
-        self.assertEqual(len(edges), 17)
+        self.assertEqual(len(edges), 8)
 
     def test_dijkstra_equals_astar_on_all_pairs(self):
-        nodes = CITY_GRAPH.get_all_nodes()
+        nodes = self.graph.get_all_nodes()
         for src in nodes:
             for dst in nodes:
-                cmp = compare_dijkstra_vs_astar(src, dst)
-                self.assertTrue(cmp["paths_equal_cost"], msg=f"Mismatch {src} -> {dst}: {cmp}")
+                cmp = compare_dijkstra_vs_astar(self.graph, src, dst)
+                self.assertTrue(cmp["paths_equal_cost"], msg=f"Mismatch {src} -> {dst}")
                 self.assertLessEqual(cmp["astar"]["nodes_explored"], cmp["dijkstra"]["nodes_explored"])
 
     def test_blocked_roads_and_tarjan_bridges(self):
-        # Blocking both roads out of Sahastradhara isolates it
-        blocked = [("Jakhan", "Sahastradhara"), ("Sahastradhara", "Raipur")]
-        _, rep = build_connectivity_map(CITY_GRAPH, blocked)
+        _, rep = build_connectivity_map(self.graph, [("D", "E"), ("E", "F")])
         self.assertFalse(rep["fully_connected"])
         self.assertEqual(rep["total_components"], 2)
 
-        # Blocking only one leaves the other as a Tarjan critical bridge!
-        bridges = CITY_GRAPH.find_critical_roads([("Jakhan", "Sahastradhara")])
+        bridges = self.graph.find_critical_roads([("D", "E")])
         bset = {tuple(sorted([b["from"], b["to"]])) for b in bridges}
-        self.assertIn(("Raipur", "Sahastradhara"), bset)
+        self.assertIn(("E", "F"), bset)
 
     def test_kruskal_mst_optimal_edges(self):
-        mst = kruskal_mst(CITY_GRAPH)
+        mst = kruskal_mst(self.graph)
         self.assertTrue(mst["spans_entire_city"])
-        self.assertEqual(mst["edge_count"], len(CITY_GRAPH.get_all_nodes()) - 1)
+        self.assertEqual(mst["edge_count"], len(self.graph.get_all_nodes()) - 1)
         self.assertLess(mst["mst_total_km"], mst["full_network_km"])
 
     def test_knapsack_dp_always_ge_greedy(self):
-        vols = [
-            {"id": "v1", "name": "A", "group": "NDRF"},
-            {"id": "v2", "name": "B", "group": "Medical"},
-            {"id": "v3", "name": "C", "group": "Rescue"},
-            {"id": "v4", "name": "D", "group": "Logistics"},
-            {"id": "v5", "name": "E", "group": "Firefighting"},
-            {"id": "v6", "name": "F", "group": "Comms"},
-        ]
+        vols = [{"id": f"v{i}", "name": g, "group": g} for i, g in enumerate(FIXTURE_SKILLS)]
         for b in (6, 8, 10, 12, 15):
-            res = knapsack_optimize(vols, "Fire", max_budget=b)
+            res = knapsack_optimize(vols, skill_profiles=FIXTURE_SKILLS, preferred_skills={"Firefighting", "Medical"}, budget=b)
             self.assertGreaterEqual(res["total_value"], res["greedy"]["total_value"])
             self.assertLessEqual(res["total_cost"], b)
-        sup = get_supplies_allocation(["Water", "First Aid", "Oxygen", "Ropes"], capacity=10)
+        sup = get_supplies_allocation(list(FIXTURE_SUPPLIES.keys()), FIXTURE_SUPPLIES, capacity=10)
         self.assertLessEqual(sup["total_weight"], 10)
 
     def test_priority_heap_order_and_lazy_delete(self):

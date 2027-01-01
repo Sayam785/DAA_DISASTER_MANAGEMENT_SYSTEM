@@ -6,6 +6,7 @@ venv/
 *.db
 *.db-shm
 *.db-wal
+uploads/
 .vscode/
 .idea/
 Thumbs.db

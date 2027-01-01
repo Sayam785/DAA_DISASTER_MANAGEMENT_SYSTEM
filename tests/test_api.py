@@ -1,120 +1,138 @@
-"""End-to-end API, SQLite schema, strict 3-role RBAC, SLA, shelters, alerts & audit tests for ResQFlow 3.0."""
+"""End-to-end API tests: zero-hardcode config, 17-table DB, photo proof + SHA-256, anti-hoax, RBAC & Master Data CRUD."""
 
 from __future__ import annotations
 
+import hashlib
+import io
 import os
 import tempfile
 import unittest
 from pathlib import Path
 
-os.environ["RESQFLOW_DB_PATH"] = str(Path(tempfile.mkdtemp(prefix="resqflow-v3-test-")) / "test.db")
+_TMP = Path(tempfile.mkdtemp(prefix="resqflow-v4-test-"))
+os.environ["RESQFLOW_DB_PATH"] = str(_TMP / "test.db")
+os.environ["RESQFLOW_UPLOAD_DIR"] = str(_TMP / "uploads")
+os.environ["SHOW_DEMO_HINTS"] = "false"
 
 from app import create_app
 
+# Minimal genuine 1x1 PNG binary
+VALID_PNG = (
+    b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+    b"\x08\x02\x00\x00\x00\x90wS\xde\x00\x00\x00\x0cIDATx\x9cc\xf8\xcf\xc0"
+    b"\x00\x00\x03\x01\x01\x00\x18\xdd\x8d\xb0\x00\x00\x00\x00IEND\xaeB`\x82"
+)
 
-class TestResQFlowV3(unittest.TestCase):
+
+class TestResQFlowV4(unittest.TestCase):
     def setUp(self):
         self.app = create_app()
         self.app.config["TESTING"] = True
         self.client = self.app.test_client()
 
-    def test_health_and_unauthenticated_guards(self):
-        h = self.client.get("/api/health")
-        self.assertEqual(h.status_code, 200)
-        self.assertEqual(h.get_json()["tables"], 10)
-        self.assertEqual(self.client.get("/api/disasters").status_code, 401)
-        self.assertEqual(self.client.get("/api/admin/overview").status_code, 401)
-        self.assertEqual(self.client.get("/api/shelters").status_code, 401)
+    def test_public_config_and_17_table_schema(self):
+        cfg = self.client.get("/api/config").get_json()
+        self.assertIn("helplines", cfg)
+        self.assertNotIn("demo_hints", cfg)  # SHOW_DEMO_HINTS=false hides demo hints
+        h = self.client.get("/api/health").get_json()
+        self.assertTrue(h["ok"])
+        self.assertEqual(h["tables"], 17)
+        self.assertEqual(self.client.get("/api/evidence/1").status_code, 401)
 
-    def test_full_three_role_rbac_and_government_lifecycle(self):
-        # 1. Citizen registration & strict isolation
-        reg = self.client.post("/api/register", json={
-            "username": "cit_qa3", "password": "Password1", "full_name": "QA Citizen", "phone": "9876543210",
-        })
-        self.assertEqual(reg.status_code, 201)
+    def test_photo_proof_spoof_rejection_rbac_and_master_crud(self):
+        # 1. Citizen registers & tests spoofed fake image rejection
+        self.assertEqual(
+            self.client.post("/api/register", json={"username": "cit_a", "password": "Password1", "full_name": "Citizen A"}).status_code,
+            201,
+        )
+        spoof = self.client.post(
+            "/api/report",
+            data={
+                "type": "Accident", "location": "Clock Tower", "severity": "8", "people_affected": "2",
+                "description": "Collision near roundabout",
+                "photos": (io.BytesIO(b"<script>alert(1)</script>"), "fake.jpg"),
+            },
+            content_type="multipart/form-data",
+        )
+        self.assertEqual(spoof.status_code, 400)
+        self.assertIn("genuine", spoof.get_json()["error"].lower())
 
-        # Citizen must NOT access Admin/DAA endpoints
-        for forbidden in ["/api/mst", "/api/connectivity", "/api/map-data", "/api/volunteers", "/api/admin/overview", "/api/admin/audit-logs", "/api/admin/system-design", "/api/admin/export-csv"]:
-            self.assertEqual(self.client.get(forbidden).status_code, 403, f"Citizen leaked access to {forbidden}")
-        self.assertEqual(self.client.post("/api/optimize", json={"disaster_id": 1}).status_code, 403)
-        self.assertEqual(self.client.post("/api/block-road", json={"from": "ISBT", "to": "Dalanwala"}).status_code, 403)
-
-        # Citizen submits emergency report -> receives DDN tracking code + SLA target
-        rep = self.client.post("/api/report", json={
-            "type": "Fire", "location": "Clock Tower", "severity": 9, "people_affected": 12,
-            "is_emergency": True, "supplies_needed": "Fire Gear, Oxygen", "description": "Smoke in market block",
-        })
+        # 2. Valid PNG photo proof upload succeeds & computes SHA-256
+        rep = self.client.post(
+            "/api/report",
+            data={
+                "type": "Accident", "location": "Clock Tower", "severity": "9", "people_affected": "3",
+                "is_emergency": "true", "description": "Real vehicle collision with blocked lane",
+                "evidence_caption": "Front lane impact",
+                "photos": (io.BytesIO(VALID_PNG), "scene_photo.png"),
+            },
+            content_type="multipart/form-data",
+        )
         self.assertEqual(rep.status_code, 201)
-        rjson = rep.get_json()
-        did = rjson["disaster_id"]
-        self.assertTrue(rjson["tracking_code"].startswith("DDN-"))
-        self.assertEqual(rjson["sla_minutes"], 15)
+        did = rep.get_json()["disaster_id"]
+        self.assertEqual(rep.get_json()["evidence_count"], 1)
 
-        # Citizen sees ONLY own report & no internal assigned_volunteers list
-        cd = self.client.get("/api/disasters").get_json()
-        self.assertEqual(len(cd), 1)
-        self.assertNotIn("assigned_volunteers", cd[0])
+        mine = self.client.get("/api/disasters").get_json()
+        ev = mine[0]["evidence"][0]
+        self.assertEqual(ev["sha256_hash"], hashlib.sha256(VALID_PNG).hexdigest())
+        with self.client.get(ev["url"]) as r_own:
+            self.assertEqual(r_own.status_code, 200)
 
-        # Citizen finds nearest shelters ranked by Dijkstra distance
-        sh = self.client.get("/api/shelters?origin=Clock%20Tower").get_json()
-        self.assertGreaterEqual(len(sh), 6)
-        self.assertIsNotNone(sh[0]["distance_km"])
-
-        # Role tab mismatch protection on login
+        # 3. Unrelated citizen CANNOT view cit_a's evidence photo (HTTP 403!)
         self.client.post("/api/logout")
-        mismatch = self.client.post("/api/login", json={"username": "admin", "password": "admin123", "expected_role": "user"})
-        self.assertEqual(mismatch.status_code, 403)
+        self.client.post("/api/register", json={"username": "cit_b", "password": "Password1"})
+        self.assertEqual(self.client.get(ev["url"]).status_code, 403)
+        self.assertEqual(self.client.get("/api/admin/master-data").status_code, 403)
 
-        # 2. Admin / EOC flow: verify -> smart assign -> alert -> shelter -> road -> DAA -> overview -> system design
-        adm = self.client.post("/api/login", json={"username": "admin", "password": "admin123", "expected_role": "admin"})
-        self.assertEqual(adm.status_code, 200)
+        # 4. Admin views photo, verifies headers (nosniff + CSP sandbox), smart-assigns, tests anti-hoax reject on second report
+        self.client.post("/api/logout")
+        self.assertEqual(self.client.post("/api/login", json={"username": "admin", "password": "admin123", "expected_role": "admin"}).status_code, 200)
+        with self.client.get(ev["url"]) as img_resp:
+            self.assertEqual(img_resp.status_code, 200)
+            self.assertEqual(img_resp.headers["X-Content-Type-Options"], "nosniff")
+            self.assertEqual(img_resp.headers["Content-Security-Policy"], "sandbox")
+
         self.assertEqual(self.client.post("/api/verify", json={"disaster_id": did}).status_code, 200)
         aa = self.client.post("/api/auto-assign", json={"disaster_id": did})
         self.assertEqual(aa.status_code, 200)
-        assigned_vid = aa.get_json()["assigned"][0]["volunteer_id"]
+        vid = aa.get_json()["assigned"][0]["volunteer_id"]
 
-        # Alert broadcast + toggle
-        al = self.client.post("/api/alerts", json={"title": "Smoke Exclusion Zone", "severity": "Critical", "target_location": "Clock Tower", "message": "Keep 200m clear of market lane."})
-        self.assertEqual(al.status_code, 201)
-        aid = al.get_json()["alert_id"]
-        self.assertEqual(self.client.post(f"/api/alerts/{aid}/toggle").status_code, 200)
-
-        # Shelter update
-        sid = sh[0]["id"]
-        self.assertEqual(self.client.post(f"/api/shelters/{sid}/update", json={"occupied": 50, "status": "Open"}).status_code, 200)
-
-        # DAA & overview & system design & audit & CSV export
-        self.assertTrue(self.client.post("/api/compare-routing", json={"from": "Prem Nagar", "to": "Sahastradhara"}).get_json()["paths_equal_cost"])
-        self.assertGreaterEqual(self.client.post("/api/optimize", json={"disaster_id": did}).get_json()["knapsack"]["dp_advantage"], 0)
-        self.assertTrue(self.client.get("/api/mst").get_json()["spans_entire_city"])
-        self.assertEqual(self.client.get("/api/admin/overview").status_code, 200)
-        self.assertEqual(len(self.client.get("/api/admin/system-design").get_json()["tables"]), 10)
-        self.assertGreater(len(self.client.get("/api/admin/audit-logs").get_json()), 3)
-        csv_resp = self.client.get("/api/admin/export-csv")
-        self.assertEqual(csv_resp.status_code, 200)
-        self.assertIn("Tracking Code", csv_resp.data.decode("utf-8-sig"))
-
-        # 3. Responder flow: strict RBAC, safe route, nearest shelters, stage -> OnScene, check-in, SitRep
+        # Assigned responder CAN view the photo & upload scene_proof photo
         self.client.post("/api/logout")
-        vlogin = self.client.post("/api/login", json={"username": assigned_vid, "password": "1234", "expected_role": "volunteer"})
-        self.assertEqual(vlogin.status_code, 200)
-        self.assertEqual(self.client.get("/api/admin/overview").status_code, 403)
-        self.assertEqual(self.client.get("/api/mst").status_code, 403)
-        self.assertEqual(self.client.post("/api/report", json={"type": "Fire", "location": "ISBT", "description": "no"}).status_code, 403)
+        self.client.post("/api/login", json={"username": vid, "password": "1234", "expected_role": "volunteer"})
+        with self.client.get(ev["url"]) as r_own:
+            self.assertEqual(r_own.status_code, 200)
+        up2 = self.client.post(
+            f"/api/incidents/{did}/evidence",
+            data={"caption": "Responder arrival", "photos": (io.BytesIO(VALID_PNG), "onscene.png")},
+            content_type="multipart/form-data",
+        )
+        self.assertEqual(up2.status_code, 201)
 
-        mission = self.client.get("/api/volunteer-mission").get_json()
-        self.assertEqual(mission["disaster_details"]["id"], did)
-        self.assertIn("recommended_route", mission)
-        self.assertGreaterEqual(len(mission["nearest_shelters"]), 1)
-        self.assertEqual(self.client.post("/api/volunteer-stage", json={"stage": "OnScene"}).status_code, 200)
-        self.assertEqual(self.client.post("/api/volunteer-location", json={"location": "Dalanwala"}).status_code, 200)
-        self.assertEqual(self.client.post("/api/volunteer-update", json={"disaster_id": did, "priority": "Crisis", "description": "Fire contained on ground floor."}).status_code, 200)
-
-        # 4. Admin closes incident with notes & releases responder
+        # 5. Admin Master Data CRUD: add sector, road, shelter, responder, toggle require_photo_proof
         self.client.post("/api/logout")
         self.client.post("/api/login", json={"username": "admin", "password": "admin123", "expected_role": "admin"})
-        res = self.client.post("/api/resolve", json={"disaster_id": did, "closure_notes": "Hazard neutralized and cleared."})
-        self.assertEqual(res.status_code, 200)
+        self.assertEqual(self.client.post("/api/admin/locations", json={"name": "Patel Nagar", "lat": 30.311, "lon": 78.021, "zone_code": "Z-11"}).status_code, 201)
+        self.assertEqual(self.client.post("/api/admin/roads", json={"loc_a": "Patel Nagar", "loc_b": "ISBT", "distance_km": 2.4, "road_type": "Arterial"}).status_code, 201)
+        self.assertEqual(self.client.post("/api/admin/shelters", json={"name": "Patel Nagar Relief Hall", "kind": "Shelter", "location": "Patel Nagar", "capacity": 100}).status_code, 201)
+        self.assertEqual(self.client.post("/api/admin/responders", json={"id": "v201", "name": "Unit 201", "skill_group": "Medical", "location": "Patel Nagar", "password": "pw1234"}).status_code, 201)
+        self.assertEqual(self.client.post("/api/admin/settings", json={"settings": {"require_photo_proof": "true"}}).status_code, 200)
+
+        # Now citizen report WITHOUT photo proof must be blocked with 400!
+        self.client.post("/api/logout")
+        self.client.post("/api/login", json={"username": "cit_b", "password": "Password1", "expected_role": "user"})
+        no_photo = self.client.post("/api/report", json={"type": "Fire", "location": "ISBT", "severity": 6, "description": "No photo attached"})
+        self.assertEqual(no_photo.status_code, 400)
+
+        # Admin anti-hoax rejection & restore require_photo_proof=false
+        self.client.post("/api/logout")
+        self.client.post("/api/login", json={"username": "admin", "password": "admin123", "expected_role": "admin"})
+        self.assertEqual(self.client.post("/api/admin/settings", json={"settings": {"require_photo_proof": "false"}}).status_code, 200)
+        hoax = self.client.post("/api/report", json={"type": "Other", "location": "ISBT", "severity": 3, "description": "Unverified tip"}).get_json()["disaster_id"]
+        self.assertEqual(self.client.post("/api/reject", json={"disaster_id": hoax, "reason": "Duplicate false alarm"}).status_code, 200)
+
+        self.assertEqual(len(self.client.get("/api/admin/system-design").get_json()["tables"]), 17)
+        self.assertTrue(self.client.get("/api/mst").get_json()["spans_entire_city"])
 
 
 if __name__ == "__main__":

@@ -1,45 +1,11 @@
-"""Weighted undirected city graph for Dehradun with Haversine distance, BFS, and Tarjan bridge detection."""
+"""Pure weighted undirected city graph engine (zero hardcoded city data — loaded from SQLite)."""
 
 from __future__ import annotations
 
 import math
 from collections import deque
 from threading import RLock
-from typing import Iterable
-
-DEHRADUN_LOCATIONS: dict[str, dict[str, float]] = {
-    "Clock Tower":   {"lat": 30.3254, "lon": 78.0439},
-    "ISBT":          {"lat": 30.3158, "lon": 78.0322},
-    "Rajpur Road":   {"lat": 30.3397, "lon": 78.0680},
-    "Prem Nagar":    {"lat": 30.3078, "lon": 77.9946},
-    "Jakhan":        {"lat": 30.3512, "lon": 78.0735},
-    "Sahastradhara": {"lat": 30.3780, "lon": 78.1120},
-    "Ballupur":      {"lat": 30.3290, "lon": 78.0795},
-    "Clement Town":  {"lat": 30.2910, "lon": 78.0120},
-    "Dalanwala":     {"lat": 30.3189, "lon": 78.0580},
-    "Raipur":        {"lat": 30.3630, "lon": 78.0840},
-}
-
-# Deduplicated undirected road network (17 unique edges; previously had 2 duplicate reversed edges).
-CITY_GRAPH_EDGES: list[tuple[str, str, float]] = [
-    ("Clock Tower", "ISBT",        3.2),
-    ("Clock Tower", "Rajpur Road", 3.8),
-    ("Clock Tower", "Dalanwala",   1.5),
-    ("Clock Tower", "Ballupur",    4.1),
-    ("ISBT", "Prem Nagar",         5.6),
-    ("ISBT", "Clement Town",       6.2),
-    ("ISBT", "Dalanwala",          2.8),
-    ("Rajpur Road", "Jakhan",      3.3),
-    ("Rajpur Road", "Ballupur",    2.5),
-    ("Rajpur Road", "Raipur",      5.1),
-    ("Jakhan", "Sahastradhara",    5.8),
-    ("Jakhan", "Raipur",           3.9),
-    ("Sahastradhara", "Raipur",    4.2),
-    ("Prem Nagar", "Clement Town", 4.8),
-    ("Ballupur", "Dalanwala",      2.9),
-    ("Ballupur", "Raipur",         4.6),
-    ("Dalanwala", "Rajpur Road",   3.1),
-]
+from typing import Any, Iterable
 
 
 def haversine_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
@@ -61,27 +27,38 @@ def normalize_blocked_set(blocked_edges: Iterable[tuple[str, str]] | None) -> se
 
 
 class CityGraph:
-    """Thread-safe adjacency-list representation of Dehradun's weighted undirected road network."""
+    """Thread-safe adjacency-list graph built dynamically from DB locations & roads (or test fixtures)."""
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        locations: dict[str, dict[str, Any]] | None = None,
+        edges: Iterable[tuple[str, str, float]] | None = None,
+    ) -> None:
         self._lock = RLock()
+        self.coordinates: dict[str, dict[str, Any]] = {}
         self.adjacency: dict[str, list[tuple[str, float]]] = {}
-        self.coordinates: dict[str, dict[str, float]] = dict(DEHRADUN_LOCATIONS)
-        self._build_graph()
+        self._build_graph(locations or {}, edges or [])
 
-    def _build_graph(self) -> None:
-        self.adjacency = {loc: [] for loc in self.coordinates}
-        seen: set[tuple[str, str]] = set()
-        for u, v, w in CITY_GRAPH_EDGES:
-            key = (u, v) if u < v else (v, u)
-            if key in seen or u == v:
-                continue
-            seen.add(key)
-            # Ensure edge weight >= straight-line km so Haversine stays admissible for A*
-            c1, c2 = self.coordinates[u], self.coordinates[v]
-            safe_w = max(float(w), round(haversine_km(c1["lat"], c1["lon"], c2["lat"], c2["lon"]), 2))
-            self.adjacency[u].append((v, safe_w))
-            self.adjacency[v].append((u, safe_w))
+    def _build_graph(self, locations: dict[str, dict[str, Any]], edges: Iterable[tuple[str, str, float]]) -> None:
+        with self._lock:
+            self.coordinates = {
+                str(name): {"lat": float(meta["lat"]), "lon": float(meta["lon"]), "zone_code": str(meta.get("zone_code", ""))}
+                for name, meta in locations.items()
+            }
+            self.adjacency = {loc: [] for loc in self.coordinates}
+            seen: set[tuple[str, str]] = set()
+            for u, v, w in edges:
+                if u not in self.coordinates or v not in self.coordinates or u == v:
+                    continue
+                key = (u, v) if u < v else (v, u)
+                if key in seen:
+                    continue
+                seen.add(key)
+                c1, c2 = self.coordinates[u], self.coordinates[v]
+                # Guarantee road weight >= straight-line km so Haversine remains admissible for A*
+                safe_w = max(float(w), round(haversine_km(c1["lat"], c1["lon"], c2["lat"], c2["lon"]), 2))
+                self.adjacency[u].append((v, safe_w))
+                self.adjacency[v].append((u, safe_w))
 
     def get_all_nodes(self) -> list[str]:
         return list(self.adjacency.keys())
@@ -106,8 +83,15 @@ class CityGraph:
     def has_edge(self, u: str, v: str) -> bool:
         return any(nbr == v for nbr, _ in self.adjacency.get(u, []))
 
-    def get_coordinates(self, location: str) -> dict[str, float] | None:
+    def get_coordinates(self, location: str) -> dict[str, Any] | None:
         return self.coordinates.get(location)
+
+    def get_center(self) -> dict[str, float]:
+        if not self.coordinates:
+            return {"lat": 0.0, "lon": 0.0}
+        lats = [c["lat"] for c in self.coordinates.values()]
+        lons = [c["lon"] for c in self.coordinates.values()]
+        return {"lat": round(sum(lats) / len(lats), 6), "lon": round(sum(lons) / len(lons), 6)}
 
     def heuristic_km(self, u: str, v: str) -> float:
         c1, c2 = self.coordinates.get(u), self.coordinates.get(v)
@@ -130,7 +114,7 @@ class CityGraph:
         return dist
 
     def find_critical_roads(self, blocked_edges: Iterable[tuple[str, str]] | None = None) -> list[dict[str, str]]:
-        """Tarjan's Bridge-Finding Algorithm — O(V + E). Finds roads whose failure disconnects the network."""
+        """Tarjan's Bridge-Finding Algorithm — O(V + E). Identifies single-point-of-failure corridors."""
         disc: dict[str, int] = {}
         low: dict[str, int] = {}
         timer = 0
@@ -159,7 +143,7 @@ class CityGraph:
     def to_dict(self, blocked_edges: Iterable[tuple[str, str]] | None = None) -> dict[str, object]:
         return {
             "nodes": [
-                {"id": loc, "lat": coords["lat"], "lon": coords["lon"]}
+                {"id": loc, "lat": coords["lat"], "lon": coords["lon"], "zone_code": coords.get("zone_code", "")}
                 for loc, coords in self.coordinates.items()
             ],
             "edges": self.get_unique_edges(blocked_edges),
@@ -167,4 +151,14 @@ class CityGraph:
         }
 
 
-CITY_GRAPH = CityGraph()
+def load_graph_from_db(conn: Any) -> CityGraph:
+    """Build a fresh CityGraph directly from SQLite `locations` and `roads` tables."""
+    locs = {
+        r["name"]: {"lat": r["lat"], "lon": r["lon"], "zone_code": r["zone_code"]}
+        for r in conn.execute("SELECT name, lat, lon, zone_code FROM locations ORDER BY name").fetchall()
+    }
+    edges = [
+        (r["loc_a"], r["loc_b"], float(r["distance_km"]))
+        for r in conn.execute("SELECT loc_a, loc_b, distance_km FROM roads ORDER BY loc_a, loc_b").fetchall()
+    ]
+    return CityGraph(locs, edges)
