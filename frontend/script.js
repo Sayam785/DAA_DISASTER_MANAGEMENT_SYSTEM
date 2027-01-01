@@ -7,6 +7,7 @@
   let portalMeta = null, mapData = null, adminDisasters = [];
   let mainMap = null, mainLayers = [];
   let plannerMap = null, plannerLayers = [];
+  let dsMap = null, dsLayers = [], dsOptions = [], dsIncident = null;
   let volMap = null;
 
   const ROLES = {
@@ -173,6 +174,7 @@
     document.querySelectorAll("#main-nav .nav-item").forEach((b) => b.classList.toggle("active", b.getAttribute("data-panel") === id));
     document.querySelectorAll(".panel").forEach((p) => p.classList.toggle("active", p.id === "panel-" + id));
     if (id === "a-map") { ensureMainMap(); renderMainMap(); setTimeout(() => mainMap.invalidateSize(), 120); }
+    if (id === "a-dispatch") { setTimeout(() => { if (dsMap) dsMap.invalidateSize(); loadDispatchSupport(); }, 80); }
     if (id === "a-planner") { ensurePlannerMap(); setTimeout(() => plannerMap.invalidateSize(), 120); }
     if (id === "a-directory") loadDirectory();
     if (id === "a-activity") loadActivityLog();
@@ -247,6 +249,7 @@
       const locOpts = portalMeta.locations.map((l) => `<option value="${esc(l)}">${esc(l)}</option>`).join("");
       $("cr-type").innerHTML = portalMeta.disaster_types.map((t) => `<option value="${esc(t)}">${esc(t)}</option>`).join("");
       $("cr-loc").innerHTML = locOpts; $("c-shelter-origin").innerHTML = locOpts;
+      $("cr-sup-grid").innerHTML = (portalMeta.supply_names || []).map((s) => `<label class="sup-chip"><input type="checkbox" name="cr-sup-chk" value="${esc(s)}"> ${esc(s)}</label>`).join("");
       renderBanner(portalMeta.alerts); renderAlertsList("c-alert-list", portalMeta.alerts); renderClosedRoads("c-road-list", portalMeta.blocked_roads);
     }
     await Promise.all([loadCitizenReports(), loadCitizenShelters()]);
@@ -281,7 +284,8 @@
     const fd = new FormData();
     fd.append("type", $("cr-type").value); fd.append("location", $("cr-loc").value);
     fd.append("severity", $("cr-sev").value); fd.append("people_affected", $("cr-people").value);
-    fd.append("supplies_needed", $("cr-sup").value); fd.append("description", $("cr-desc").value);
+    const chosenSupplies = Array.from(document.querySelectorAll('input[name="cr-sup-chk"]:checked')).map((el) => el.value).join(", ");
+    fd.append("supplies_needed", chosenSupplies); fd.append("description", $("cr-desc").value);
     fd.append("evidence_caption", $("cr-caption").value);
     if ($("cr-emg").checked) fd.append("is_emergency", "true");
     Array.from($("cr-photos").files || []).forEach((f) => fd.append("photos", f));
@@ -373,6 +377,61 @@
     if (alRes.ok) renderAdminAlerts(alRes.data);
     if (shRes.ok) renderShelterMgr(shRes.data);
     if (mainMap) renderMainMap();
+    if ($("panel-a-dispatch").classList.contains("active")) loadDispatchSupport();
+  }
+
+  // ---- Dispatch Support Comparison Graph + Live Curved Street Map ----
+  function ensureDsMap() { if (!dsMap) dsMap = makeMap("ds-map"); }
+
+  function plotDispatchOption(opt) {
+    if (!opt || !dsIncident) return;
+    ensureDsMap();
+    dsLayers.forEach((l) => dsMap.removeLayer(l)); dsLayers = [];
+    document.querySelectorAll(".ds-row").forEach((el) => el.classList.toggle("selected", el.getAttribute("data-ds-id") === opt.id));
+    if ($("a-vol").querySelector(`option[value="${opt.id}"]`)) $("a-vol").value = opt.id;
+
+    if (opt.geometry && opt.geometry.length >= 2) {
+      const routeLine = L.polyline(opt.geometry, { color: "#1a56db", weight: 5, opacity: 0.92 }).addTo(dsMap);
+      dsLayers.push(routeLine);
+      dsLayers.push(L.circleMarker(opt.geometry[0], { radius: 7, color: "#fff", fillColor: "#047857", fillOpacity: 1, weight: 2 }).bindTooltip(`${opt.name} (${opt.base_area})`, { permanent: true, direction: "top", offset: [0, -6], className: "node-label" }).addTo(dsMap));
+      const incPt = opt.geometry[opt.geometry.length - 1];
+      dsLayers.push(L.circleMarker(incPt, { radius: 9, color: "#fff", fillColor: "#b91c1c", fillOpacity: 1, weight: 2 }).bindTooltip(`${dsIncident.tracking_code} (${dsIncident.incident_area})`, { permanent: true, direction: "top", offset: [0, -6], className: "node-label" }).addTo(dsMap));
+      dsMap.fitBounds(routeLine.getBounds(), { padding: [36, 36] });
+    }
+    const via = (opt.directions || []).map((s) => `${s.road_name} (${s.distance_km} km)`).join(" → ");
+    $("ds-route-note").innerHTML = `<strong>${esc(opt.name)}</strong> · ${esc(opt.distance_km)} km (~${esc(opt.eta_minutes)} min) · Tel: <strong>${esc(opt.phone || "112")}</strong><br>${esc(via || "Same area — immediate dispatch")}`;
+  }
+
+  async function loadDispatchSupport() {
+    const did = Number($("a-dis").value);
+    const chartBox = $("ds-chart");
+    if (!did) {
+      chartBox.innerHTML = '<p class="small muted">No active incident selected.</p>';
+      $("ds-subtitle").textContent = "No active cases awaiting dispatch.";
+      $("ds-route-note").textContent = "";
+      return;
+    }
+    const { ok, data } = await api("/api/dispatch-options", { method: "POST", body: JSON.stringify({ disaster_id: did }) });
+    if (!ok || data.error) { chartBox.innerHTML = `<p class="small muted">${esc(data.error || "Unable to compute routes.")}</p>`; return; }
+    dsIncident = data;
+    dsOptions = data.options || [];
+    $("ds-subtitle").textContent = `Comparing ${dsOptions.length} reachable rescue agency/agencies for ${data.tracking_code} (${data.incident_type} at ${data.incident_area}). Click any row to preview its route.`;
+    if (!dsOptions.length) { chartBox.innerHTML = '<p class="small muted">No available units have an open road route to this area.</p>'; return; }
+    const maxEta = Math.max(...dsOptions.map((o) => Number(o.eta_minutes)), 1);
+    chartBox.innerHTML = dsOptions.map((o, idx) => `
+      <div class="ds-row" data-ds-id="${esc(o.id)}">
+        <div class="bar-head" style="gap:8px;align-items:flex-start;">
+          <span><strong>${esc(o.name)}</strong> ${idx === 0 && o.specialty_match ? '<span class="badge b-ok">BEST MATCH</span>' : (o.specialty_match ? '<span class="badge b-ok">MATCH</span>' : '<span class="badge b-info">' + esc(o.agency_type) + '</span>')}</span>
+          <strong style="white-space:nowrap;flex-shrink:0;">${o.distance_km} km · ${o.eta_minutes} min</strong>
+        </div>
+        <div class="bar-track"><div class="bar-fill ${o.specialty_match ? "ok" : ""}" style="width:${Math.max(8, Math.round((Number(o.eta_minutes) / maxEta) * 100))}%"></div></div>
+        <div class="tiny muted mt-4">${esc(o.base_area)} · ${esc(o.specialty)} · Tel ${esc(o.phone || "112")}</div>
+      </div>`).join("");
+    chartBox.querySelectorAll(".ds-row").forEach((el) => el.addEventListener("click", () => {
+      const opt = dsOptions.find((x) => x.id === el.getAttribute("data-ds-id"));
+      if (opt) plotDispatchOption(opt);
+    }));
+    setTimeout(() => { ensureDsMap(); dsMap.invalidateSize(); plotDispatchOption(dsOptions[0]); }, 60);
   }
 
   function renderBars(elId, obj, cls) {
@@ -397,6 +456,7 @@
     ].map(([l, v, c]) => `<div class="kpi-box ${c}"><small>${esc(l)}</small><strong>${esc(v)}</strong></div>`).join("");
     renderBars("chart-by-type", ov.by_type, "");
     renderBars("chart-by-status", ov.by_status, "ok");
+    renderBars("chart-by-agency", ov.by_agency, "ok");
     $("chart-shelters").innerHTML = (ov.facilities_summary || []).map((s) => `<div class="bar-row"><div class="bar-head"><span>${esc(s.name)}</span><strong>${s.occupied}/${s.capacity}</strong></div><div class="bar-track"><div class="bar-fill ${s.occupancy_pct >= 85 ? "danger" : (s.occupancy_pct >= 65 ? "warn" : "ok")}" style="width:${Math.min(100, s.occupancy_pct)}%"></div></div></div>`).join("");
     $("a-recent-audit").innerHTML = (ov.recent_audit && ov.recent_audit.length)
       ? `<table><thead><tr><th>Time</th><th>Officer</th><th>Action</th><th>Reference</th><th>Details</th></tr></thead><tbody>${ov.recent_audit.map((a) => `<tr><td>${esc(a.created_at)}</td><td><strong>${esc(a.actor)}</strong></td><td>${esc(a.action)}</td><td>${esc(a.target)}</td><td>${esc(a.details)}</td></tr>`).join("")}</tbody></table>`
@@ -518,6 +578,8 @@
   // ---- Operations & Planner Actions ----
   $("a-refresh-all").addEventListener("click", loadAdminAll);
   $("a-refresh-map").addEventListener("click", loadAdminAll);
+  $("a-dis").addEventListener("change", loadDispatchSupport);
+  $("btn-refresh-ds").addEventListener("click", loadDispatchSupport);
   $("chk-essential").addEventListener("change", renderMainMap);
   $("chk-single").addEventListener("change", renderMainMap);
   $("chk-shelters").addEventListener("change", renderMainMap);
@@ -541,9 +603,24 @@
     const { ok, data } = await api("/api/plan-resources", { method: "POST", body: JSON.stringify({ disaster_id: did, budget }) });
     if (!ok || data.error) { $("rp-out").innerHTML = `<div class="callout callout-warn">${esc(data.error || "Unavailable.")}</div>`; return; }
     const units = data.recommended_units || [];
-    $("rp-out").innerHTML = `<div class="callout mb-10">Budget used: <strong>${data.budget_used} / ${data.budget_limit}</strong> · Readiness score: <strong>${data.readiness_score}</strong></div>
-      <div class="small">${units.length ? "<strong>Recommended Units:</strong> " + units.map((u) => `${esc(u.name)} (${esc(u.specialty)}, ${esc(u.area)})`).join(", ") : "No response units are registered yet. Add field units under <strong>Units &amp; Directory</strong>."}</div>
-      ${data.recommended_supplies ? `<div class="small mt-8"><strong>Recommended Relief Supplies:</strong> ${esc((data.recommended_supplies.selected_supplies || []).join(", "))} (${data.recommended_supplies.total_weight}/${data.recommended_supplies.capacity} load)</div>` : ""}`;
+    const sup = data.recommended_supplies;
+    const bPct = Math.min(100, Math.round((data.budget_used / Math.max(1, data.budget_limit)) * 100));
+    const loadPct = sup ? Math.min(100, Math.round((sup.total_weight / Math.max(1, sup.capacity)) * 100)) : 0;
+    const maxCost = Math.max(...units.map((u) => Number(u.cost_units)), 1);
+    $("rp-out").innerHTML = `
+      <div class="two-col">
+        <div>
+          <div class="bar-row"><div class="bar-head"><span><strong>Dispatch Budget Used</strong></span><strong>${data.budget_used} / ${data.budget_limit} units (${bPct}%)</strong></div><div class="bar-track"><div class="bar-fill ${bPct > 90 ? "warn" : "ok"}" style="width:${bPct}%"></div></div></div>
+          ${sup ? `<div class="bar-row mt-8"><div class="bar-head"><span><strong>Relief Vehicle Load</strong></span><strong>${sup.total_weight} / ${sup.capacity} units (${loadPct}%)</strong></div><div class="bar-track"><div class="bar-fill" style="width:${loadPct}%"></div></div></div>` : ""}
+          <div class="small mt-8"><strong>Readiness Score:</strong> ${data.readiness_score} (from ${data.available_units_checked} available agency unit(s))</div>
+          ${sup && sup.selected_supplies && sup.selected_supplies.length ? `<div class="small mt-4"><strong>Recommended Supplies:</strong> ${esc(sup.selected_supplies.join(", "))}</div>` : ""}
+          ${sup && sup.unrecognized_items && sup.unrecognized_items.length ? `<div class="callout callout-warn tiny mt-8">Ignored invalid / non-catalog supply entries: <strong>${esc(sup.unrecognized_items.join(", "))}</strong></div>` : ""}
+        </div>
+        <div>
+          <div class="small mb-10"><strong>Recommended Response Agencies (${units.length})</strong></div>
+          ${units.length ? units.map((u) => `<div class="bar-row"><div class="bar-head"><span><strong>${esc(u.name)}</strong> ${u.specialty_match ? '<span class="badge b-ok">MATCH</span>' : ""}</span><span>${u.cost_units} units</span></div><div class="bar-track"><div class="bar-fill ${u.specialty_match ? "ok" : ""}" style="width:${Math.round((u.cost_units / maxCost) * 100)}%"></div></div><div class="tiny muted">${esc(u.specialty)} · ${esc(u.area)}</div></div>`).join("") : '<p class="small muted">No units fit inside that budget limit — try increasing the budget override.</p>'}
+        </div>
+      </div>`;
   });
 
   $("btn-net-status").addEventListener("click", async () => {
@@ -589,10 +666,25 @@
     const locOpts = data.locations.map((l) => `<option value="${esc(l.name)}">${esc(l.name)}</option>`).join("");
     $("mv-loc").innerHTML = locOpts; $("ms-loc").innerHTML = locOpts;
     $("mv-grp").innerHTML = data.skill_groups.map((g) => `<option value="${esc(g.name)}">${esc(g.name)}</option>`).join("");
-    $("a-roster-heading").textContent = `Active Response Units (${data.volunteers.length})`;
+    $("a-roster-heading").textContent = `Official Rescue Agencies & Units (${data.volunteers.length})`;
     $("a-vol-roster").innerHTML = data.volunteers.length
-      ? data.volunteers.map((v) => `<div class="unit-card ${v.is_available ? "" : "busy"}"><strong>${esc(v.name)}</strong><div class="tiny muted">${esc(v.group)} · ${esc(v.location)}</div><div class="mt-4">${v.is_available ? '<span class="badge b-ok">Available</span>' : `<span class="badge b-warn">${esc(v.mission_stage)}</span>`}</div></div>`).join("")
-      : '<p class="small muted">No field response units registered yet. Add your first unit above.</p>';
+      ? data.volunteers.map((v) => `<div class="unit-card ${v.is_available ? "" : "busy"}">
+          <strong>${esc(v.name)}</strong>
+          <div class="tiny muted">${esc(v.agency_type)} · ${esc(v.location)}</div>
+          ${v.phone ? `<div class="tiny mt-4">Tel: <strong>${esc(v.phone)}</strong></div>` : ""}
+          <div class="row-between mt-8">
+            ${v.is_available ? '<span class="badge b-ok">Available</span>' : `<span class="badge b-warn">${esc(v.mission_stage)}</span>`}
+            <button type="button" class="btn btn-secondary btn-xs" data-set-pw="${esc(v.id)}">Set Login</button>
+          </div>
+        </div>`).join("")
+      : '<p class="small muted">No field response units registered yet.</p>';
+    $("a-vol-roster").querySelectorAll("[data-set-pw]").forEach((btn) => btn.addEventListener("click", async () => {
+      const vid = btn.getAttribute("data-set-pw");
+      const pw = prompt(`Set field-unit login password for "${vid}" (min ${cfg ? cfg.min_password_len : 8} characters):`, "");
+      if (!pw) return;
+      const r = await api(`/api/admin/responders/${encodeURIComponent(vid)}/password`, { method: "POST", body: JSON.stringify({ password: pw }) });
+      alert(r.data.message || r.data.error);
+    }));
     $("m-settings-table").innerHTML = `<table><thead><tr><th>Setting</th><th>Value</th><th>Description</th></tr></thead><tbody>${data.settings.map((s) => `<tr><td><strong>${esc(s.key.replace(/_/g, " "))}</strong></td><td><input data-setting-key="${esc(s.key)}" value="${esc(s.value)}" style="min-width:190px;"></td><td class="small muted">${esc(s.description)}</td></tr>`).join("")}</tbody></table>`;
   }
   $("m-vol-form").addEventListener("submit", async (e) => { e.preventDefault(); const r = await api("/api/admin/responders", { method: "POST", body: JSON.stringify({ id: $("mv-id").value, name: $("mv-name").value, skill_group: $("mv-grp").value, location: $("mv-loc").value, phone: $("mv-phone").value, password: $("mv-pw").value }) }); msg("mv-msg", r.data.message || r.data.error, r.ok); if (r.ok) { $("m-vol-form").reset(); loadDirectory(); loadAdminAll(); } });

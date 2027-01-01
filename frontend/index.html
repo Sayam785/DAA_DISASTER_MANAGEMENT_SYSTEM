@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>District Emergency Operations Center</title>
   <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
-  <link rel="stylesheet" href="styles.css?v=5.1">
+  <link rel="stylesheet" href="styles.css?v=5.2">
 </head>
 <body>
   <!-- Official Navy Masthead -->
@@ -115,7 +115,10 @@
                 <div class="fg"><label for="cr-sev">Severity (1 Minor – 10 Critical)</label><input id="cr-sev" type="number" min="1" max="10" value="6" required></div>
                 <div class="fg"><label for="cr-people">People Affected (approx.)</label><input id="cr-people" type="number" min="0" max="50000" value="1" required></div>
               </div>
-              <div class="fg"><label for="cr-sup">Relief Supplies Needed (optional)</label><input id="cr-sup" placeholder="e.g. Drinking Water, First Aid Kits, Stretchers"></div>
+              <div class="fg">
+                <label>Relief Supplies Needed (select all that apply)</label>
+                <div class="chip-grid" id="cr-sup-grid"></div>
+              </div>
               <div class="fg"><label for="cr-desc">Exact Location &amp; Situation Details</label><textarea id="cr-desc" rows="3" required minlength="5" placeholder="Mention nearby landmark, road name, injuries, or access obstructions..."></textarea></div>
               <div class="fg">
                 <label for="cr-photos" id="cr-photos-label">Scene Photo Proof (JPEG / PNG / WEBP)</label>
@@ -201,9 +204,12 @@
           </div>
         </div>
         <section class="kpi-grid mb-14" id="a-kpi-strip"></section>
-        <div class="three-col mb-14">
+        <div class="two-col mb-14">
           <div class="card"><h3>Cases by Category</h3><div id="chart-by-type"></div></div>
           <div class="card"><h3>Cases by Status</h3><div id="chart-by-status"></div></div>
+        </div>
+        <div class="two-col mb-14">
+          <div class="card"><h3>Available Response Agencies</h3><div id="chart-by-agency"></div></div>
           <div class="card"><h3>Hospital &amp; Staging Occupancy</h3><div id="chart-shelters"></div></div>
         </div>
         <div class="card">
@@ -237,6 +243,22 @@
             <p class="msg" id="a-res-msg"></p>
           </div>
         </div>
+        <div class="card mb-14" id="dispatch-support-card">
+          <div class="row-between mb-10">
+            <div>
+              <h3>Dispatch Support — Agency Response Time &amp; Route Map</h3>
+              <p class="tiny muted" id="ds-subtitle">Select an active case above to compare real driving distances, ETAs, and street routes for every available rescue agency.</p>
+            </div>
+            <button type="button" class="btn btn-secondary btn-xs" id="btn-refresh-ds">Refresh Comparison</button>
+          </div>
+          <div class="two-col">
+            <div id="ds-chart"><p class="small muted">No active case selected.</p></div>
+            <div>
+              <div id="ds-map" class="map-box-sm"></div>
+              <div class="tiny muted mt-8" id="ds-route-note"></div>
+            </div>
+          </div>
+        </div>
         <div id="a-disaster-list"></div>
       </section>
 
@@ -263,7 +285,7 @@
 
       <section class="panel" id="panel-a-planner">
         <div class="page-head"><div><p class="eyebrow">Dispatch Decision Support</p><h1>Route &amp; Resource Planner</h1></div></div>
-        <div class="two-col mb-14">
+        <div class="split-asym mb-14">
           <div class="card">
             <h3>Emergency Route Planner</h3>
             <p class="muted small mb-10">Finds the fastest open driving route between any two Dehradun areas, automatically detouring around closed roads.</p>
@@ -274,19 +296,19 @@
             <button type="button" class="btn btn-primary btn-sm mb-12" id="btn-plan-route">Find Best Open Route</button>
             <div id="rt-out" class="small muted"></div>
           </div>
-
-          <div class="card">
-            <h3>Team &amp; Relief Package Planner</h3>
-            <p class="muted small mb-10">Recommends the best mix of available response units and relief supplies within an assigned budget.</p>
-            <div class="two-col-tight">
-              <div class="fg"><label for="rp-dis">Incident Case</label><select id="rp-dis"></select></div>
-              <div class="fg"><label for="rp-budget">Budget Override (optional)</label><input id="rp-budget" type="number" min="1" max="100" placeholder="Auto by category"></div>
-            </div>
-            <button type="button" class="btn btn-primary btn-sm mb-12" id="btn-plan-res">Recommend Response Package</button>
-            <div id="rp-out" class="small muted"></div>
-          </div>
+          <div class="card"><h3>Live Route Preview</h3><div id="planner-map" class="map-box-sm"></div></div>
         </div>
-        <div class="two-col mb-14">
+        <div class="card mb-14">
+          <h3>Team &amp; Relief Package Planner</h3>
+          <p class="muted small mb-10">Recommends the best combination of available rescue agencies and relief supplies within budget.</p>
+          <div class="two-col-tight">
+            <div class="fg"><label for="rp-dis">Incident Case</label><select id="rp-dis"></select></div>
+            <div class="fg"><label for="rp-budget">Budget Override (optional)</label><input id="rp-budget" type="number" min="1" max="100" placeholder="Auto by category"></div>
+          </div>
+          <button type="button" class="btn btn-primary btn-sm mb-12" id="btn-plan-res">Recommend Response Package</button>
+          <div id="rp-out" class="small muted"></div>
+        </div>
+        <div class="two-col">
           <div class="card">
             <h3>Road Network Status</h3>
             <p class="muted small mb-10">Check whether all Dehradun areas remain reachable and identify roads with no alternate detour.</p>
@@ -300,7 +322,6 @@
             <div id="ec-out" class="small muted"></div>
           </div>
         </div>
-        <div class="card"><h3>Planned Route Preview</h3><div id="planner-map" class="map-box-sm"></div></div>
       </section>
 
       <section class="panel" id="panel-a-ops">
@@ -418,6 +439,6 @@
   </div>
 
   <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
-  <script src="script.js?v=5.1"></script>
+  <script src="script.js?v=5.3"></script>
 </body>
 </html>

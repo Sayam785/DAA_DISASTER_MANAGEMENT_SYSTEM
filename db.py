@@ -33,6 +33,12 @@ def get_db(*, commit: bool = False) -> Iterator[sqlite3.Connection]:
         conn.close()
 
 
+def _add_col_if_missing(conn: sqlite3.Connection, table: str, column: str, definition: str) -> None:
+    cols = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+    if column not in cols:
+        conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+
+
 def init_db() -> None:
     with _init_lock:
         Settings.DB_PATH.parent.mkdir(parents=True, exist_ok=True)
@@ -40,7 +46,9 @@ def init_db() -> None:
         with get_db(commit=True) as conn:
             if Settings.SCHEMA_PATH.is_file():
                 conn.executescript(Settings.SCHEMA_PATH.read_text(encoding="utf-8"))
-        # Load ONLY verified reference data (locations, real road geometries, hospitals, catalogs) — ZERO fake users/incidents/alerts
+            _add_col_if_missing(conn, "volunteers", "agency_type", "TEXT NOT NULL DEFAULT 'Emergency Unit'")
+            _add_col_if_missing(conn, "volunteers", "address", "TEXT NOT NULL DEFAULT ''")
+        # Load ONLY verified reference data (locations, real road geometries, hospitals, official rescue agencies, catalogs)
         from seed import seed_reference_data
         seed_reference_data()
 
@@ -209,12 +217,15 @@ def serialize_disaster(row: sqlite3.Row, conn: sqlite3.Connection, *, include_in
 
 
 def serialize_volunteer(row: sqlite3.Row) -> dict[str, Any]:
+    keys = set(row.keys())
     return {
         "id": row["id"],
         "name": row["name"],
         "group": row["skill_group"],
+        "agency_type": row["agency_type"] if "agency_type" in keys else "Emergency Unit",
+        "address": row["address"] if "address" in keys else "",
         "location": row["location"],
-        "phone": row["phone"] if "phone" in row.keys() else "",
+        "phone": row["phone"] if "phone" in keys else "",
         "is_available": bool(row["is_available"]),
         "assigned_to": row["assigned_to"],
         "mission_stage": row["mission_stage"] or ("Standby" if row["is_available"] else "EnRoute"),

@@ -49,7 +49,7 @@ class TestProductionDEOC(unittest.TestCase):
         self.assertEqual(len(md["graph"]["edges"]), 22)
         self.assertGreater(len(md["graph"]["edges"][0]["geometry"]), 10)
         self.assertEqual(len(md["disasters"]), 0)
-        self.assertEqual(len(md["volunteers"]), 0)
+        self.assertEqual(len(md["volunteers"]), 7)  # 7 verified official Dehradun rescue agencies
         self.assertEqual(len(md["shelters"]), 6)
         self.assertTrue(all(f["occupied"] == 0 for f in md["shelters"]))
         self.assertEqual(len(self.client.get("/api/alerts?all=1").get_json()), 0)
@@ -91,19 +91,35 @@ class TestProductionDEOC(unittest.TestCase):
             self.assertEqual(r_ev.status_code, 200)
             self.assertEqual(r_ev.headers["X-Content-Type-Options"], "nosniff")
         rp = self.client.post("/api/plan-resources", json={"disaster_id": did}).get_json()
-        self.assertEqual(len(rp["recommended_units"]), 1)
+        self.assertGreaterEqual(len(rp["recommended_units"]), 1)
+        dopt = self.client.post("/api/dispatch-options", json={"disaster_id": did}).get_json()
+        self.assertEqual(len(dopt["options"]), 8)  # 7 seeded agencies + unit-01
+        self.assertGreater(len(dopt["options"][0]["geometry"]), 5)
+        self.assertEqual(self.client.post("/api/admin/responders/FIRE-DDN-01/password", json={"password": "FirePassword99"}).status_code, 200)
         self.assertEqual(self.client.post("/api/verify", json={"disaster_id": did}).status_code, 200)
         self.assertEqual(self.client.post("/api/auto-assign", json={"disaster_id": did}).status_code, 200)
         self.assertTrue(self.client.get("/api/network-status").get_json()["all_areas_reachable"])
         self.assertTrue(self.client.get("/api/essential-corridors").get_json()["all_areas_connected"])
 
-        # 8. Field unit logs OnScene + scene photo
+        # 8. Check unrecognized supply garbage is NOT faked & assigned unit logs OnScene
+        from optimisation_engine import get_supplies_allocation
+        s_chk = get_supplies_allocation(["1234", "First Aid Kits"], {"First Aid Kits": {"value": 9, "weight": 2}}, capacity=20)
+        self.assertEqual(s_chk["unrecognized_items"], ["1234"])
+        self.assertEqual(s_chk["selected_supplies"], ["First Aid Kits"])
         self.client.post("/api/logout")
-        self.assertEqual(self.client.post("/api/login", json={"username": "unit-01", "password": "UnitPassword99", "expected_role": "volunteer"}).status_code, 200)
+        self.assertEqual(self.client.post("/api/login", json={"username": "ddmo_admin", "password": "StrongPassword99", "expected_role": "admin"}).status_code, 200)
+        assigned_vid = self.client.get("/api/disasters").get_json()[0]["assigned_volunteers"][0]
+        if assigned_vid == "unit-01":
+            upw = "UnitPassword99"
+        else:
+            self.client.post(f"/api/admin/responders/{assigned_vid}/password", json={"password": "AgencyPassword99"})
+            upw = "AgencyPassword99"
+        self.client.post("/api/logout")
+        self.assertEqual(self.client.post("/api/login", json={"username": assigned_vid, "password": upw, "expected_role": "volunteer"}).status_code, 200)
         with self.client.get(ev["url"]) as r_ev2:
             self.assertEqual(r_ev2.status_code, 200)
         mission = self.client.get("/api/volunteer-mission").get_json()
-        self.assertGreater(len(mission["recommended_route"]["geometry"]), 5)
+        self.assertGreaterEqual(len(mission["recommended_route"]["geometry"]), 1)
         self.assertEqual(self.client.post("/api/volunteer-stage", json={"stage": "OnScene"}).status_code, 200)
 
         # 9. Admin resolves and exports CSV

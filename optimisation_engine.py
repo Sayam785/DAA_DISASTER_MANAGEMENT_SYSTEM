@@ -1,4 +1,4 @@
-"""Pure 0/1 Knapsack DP vs Greedy optimizer (catalogs loaded from SQLite, zero hardcoded tables)."""
+"""Pure resource-planning optimizer (catalogs loaded from SQLite, ignores invalid supply text)."""
 
 from __future__ import annotations
 
@@ -31,7 +31,6 @@ def _score_items(
 
 
 def greedy_knapsack(items: list[dict[str, Any]], budget: int) -> dict[str, Any]:
-    """Greedy heuristic sorted by value/cost ratio — O(n log n), NOT guaranteed optimal for 0/1."""
     ordered = sorted(items, key=lambda x: (-x["ratio"], -x["value"], x["cost"], x["id"]))
     selected, used, val = [], 0, 0
     for it in ordered:
@@ -50,7 +49,6 @@ def knapsack_optimize(
     budget: int,
     affinity_bonus: int = 3,
 ) -> dict[str, Any]:
-    """0/1 Knapsack DP O(n * W) with side-by-side Greedy ratio comparison."""
     safe_budget = max(1, int(budget))
     if not volunteers:
         return {
@@ -99,16 +97,29 @@ def get_supplies_allocation(
     *,
     capacity: int = 20,
 ) -> dict[str, Any]:
+    """Match requested items strictly against the real supply catalog (ignores invalid garbage strings)."""
+    lookup = {k.lower(): k for k in supply_profiles}
     items = []
+    unrecognized = []
+    seen = set()
     for raw in supplies_list:
         s = raw.strip()
         if not s:
             continue
-        prof = supply_profiles.get(s, {"value": 5, "weight": 2})
-        items.append({"name": s, "value": int(prof["value"]), "weight": max(1, int(prof["weight"]))})
+        canonical = lookup.get(s.lower())
+        if not canonical:
+            unrecognized.append(s)
+            continue
+        if canonical in seen:
+            continue
+        seen.add(canonical)
+        prof = supply_profiles[canonical]
+        items.append({"name": canonical, "value": int(prof["value"]), "weight": max(1, int(prof["weight"]))})
+
     n, cap = len(items), max(1, int(capacity))
     if n == 0:
-        return {"selected_supplies": [], "total_weight": 0, "total_value": 0, "capacity": cap}
+        return {"selected_supplies": [], "total_weight": 0, "total_value": 0, "capacity": cap, "unrecognized_items": unrecognized}
+
     dp = [[0] * (cap + 1) for _ in range(n + 1)]
     for i in range(1, n + 1):
         wt, val = items[i - 1]["weight"], items[i - 1]["value"]
@@ -122,7 +133,9 @@ def get_supplies_allocation(
     selected.reverse()
     return {
         "selected_supplies": [x["name"] for x in selected],
+        "selected_details": selected,
         "total_weight": sum(x["weight"] for x in selected),
         "total_value": dp[n][cap],
         "capacity": cap,
+        "unrecognized_items": unrecognized,
     }

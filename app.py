@@ -770,7 +770,7 @@ def create_app() -> Flask:
         with get_db() as conn:
             graph = load_graph_from_db(conn)
             dis_all = [serialize_disaster(r, conn, include_internal=True) for r in conn.execute("SELECT * FROM disasters").fetchall()]
-            vols = conn.execute("SELECT is_available FROM volunteers").fetchall()
+            vols = [serialize_volunteer(r) for r in conn.execute("SELECT * FROM volunteers").fetchall()]
             sh_rows = [serialize_shelter(r) for r in conn.execute("SELECT * FROM shelters ORDER BY kind, name").fetchall()]
             active_alerts = conn.execute("SELECT COUNT(*) FROM public_alerts WHERE is_active = 1").fetchone()[0]
             blocked_n = conn.execute("SELECT COUNT(*) FROM blocked_roads").fetchone()[0]
@@ -781,9 +781,13 @@ def create_app() -> Flask:
         active = [x for x in dis_all if x["status"] not in ("Resolved", "Rejected")]
         by_type: dict[str, int] = defaultdict(int)
         by_status: dict[str, int] = defaultdict(int)
+        by_agency: dict[str, int] = defaultdict(int)
         for x in dis_all:
             by_type[x["type"]] += 1
             by_status[x["status"]] += 1
+        for v in vols:
+            if v["is_available"]:
+                by_agency[v["agency_type"]] += 1
         total_cap = sum(s["capacity"] for s in sh_rows)
         total_occ = sum(s["occupied"] for s in sh_rows)
 
@@ -803,6 +807,7 @@ def create_app() -> Flask:
             },
             "by_type": dict(sorted(by_type.items())),
             "by_status": dict(sorted(by_status.items())),
+            "by_agency": dict(sorted(by_agency.items())),
             "facilities_summary": [{"name": s["name"], "occupied": s["occupied"], "capacity": s["capacity"], "occupancy_pct": s["occupancy_pct"]} for s in sh_rows],
             "recent_audit": recent_audit,
         })
@@ -979,6 +984,54 @@ def create_app() -> Flask:
         return jsonify({"success": True, "message": f"Case {tcode} marked resolved."})
 
     # ---- Plain-English Route, Resource & Network Planners (Zero Jargon!) ----
+    @app.route("/api/dispatch-options", methods=["POST"])
+    @role_required("admin")
+    def dispatch_options():
+        """Return all available rescue agencies ranked by real road distance/ETA with curved route geometry for visual dispatch support."""
+        d = request.get_json(silent=True) or {}
+        try:
+            did = int(d["disaster_id"])
+        except (KeyError, TypeError, ValueError):
+            return jsonify({"error": "Select an active incident."}), 400
+        with get_db() as conn:
+            dis = conn.execute("SELECT id, tracking_code, type, location, severity, is_emergency FROM disasters WHERE id = ?", (did,)).fetchone()
+            if not dis:
+                return jsonify({"error": "Incident not found."}), 404
+            speed = get_setting_float(get_app_settings(conn), "emergency_speed_kmh", 35.0)
+            preferred = get_disaster_categories(conn, active_only=False).get(dis["type"], {}).get("preferred_skills", set())
+            graph = load_graph_from_db(conn)
+            blocked = get_blocked_edges(conn)
+            vols = [serialize_volunteer(r) for r in conn.execute("SELECT * FROM volunteers WHERE is_available = 1 ORDER BY id").fetchall()]
+            options = []
+            for v in vols:
+                rt = find_shortest_path(graph, v["location"], dis["location"], blocked_edges=blocked, speed_kmh=speed)
+                if rt.get("error"):
+                    continue
+                options.append({
+                    "id": v["id"],
+                    "name": v["name"],
+                    "agency_type": v["agency_type"],
+                    "specialty": v["group"],
+                    "base_area": v["location"],
+                    "address": v["address"],
+                    "phone": v["phone"],
+                    "specialty_match": v["group"] in preferred,
+                    "distance_km": rt["distance_km"],
+                    "eta_minutes": rt["eta_minutes"],
+                    "geometry": rt["geometry"],
+                    "directions": rt["directions"],
+                })
+            options.sort(key=lambda o: (0 if o["specialty_match"] else 1, float(o["eta_minutes"]), float(o["distance_km"])))
+            inc_coords = graph.get_coordinates(dis["location"])
+        return jsonify({
+            "disaster_id": int(dis["id"]),
+            "tracking_code": dis["tracking_code"],
+            "incident_type": dis["type"],
+            "incident_area": dis["location"],
+            "incident_coords": inc_coords,
+            "options": options,
+        })
+
     @app.route("/api/plan-route", methods=["POST"])
     @role_required("admin")
     def plan_route():
@@ -1194,6 +1247,27 @@ def create_app() -> Flask:
             conn.execute("INSERT INTO volunteers (id, name, skill_group, location, phone, is_available, mission_stage) VALUES (?, ?, ?, ?, ?, 1, 'Standby')", (rid, rname, grp, loc, phone))
             log_audit(conn, uname or "", "admin", "Unit Created", rid, f"{rname} ({grp}) based at {loc}", _client_ip())
         return jsonify({"success": True, "message": f"Created field unit {rid} ({rname})."}), 201
+
+    @app.route("/api/admin/responders/<vid>/password", methods=["POST"])
+    @role_required("admin")
+    def set_responder_password(vid: str):
+        d = request.get_json(silent=True) or {}
+        pw = str(d.get("password", ""))
+        if len(pw) < Settings.MIN_PASSWORD_LEN:
+            return jsonify({"success": False, "error": f"Password must be at least {Settings.MIN_PASSWORD_LEN} characters."}), 400
+        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        uname, _ = current_user()
+        with get_db(commit=True) as conn:
+            vrow = conn.execute("SELECT name, phone FROM volunteers WHERE id = ?", (vid,)).fetchone()
+            if not vrow:
+                return jsonify({"success": False, "error": "Unit not found."}), 404
+            existing = conn.execute("SELECT 1 FROM users WHERE username = ?", (vid,)).fetchone()
+            if existing:
+                conn.execute("UPDATE users SET password_hash = ? WHERE username = ?", (generate_password_hash(pw), vid))
+            else:
+                conn.execute("INSERT INTO users (username, password_hash, role, full_name, phone, created_at) VALUES (?, ?, 'volunteer', ?, ?, ?)", (vid, generate_password_hash(pw), vrow["name"], vrow["phone"] or "", now))
+            log_audit(conn, uname or "", "admin", "Unit Login Set", vid, "Field login credentials updated", _client_ip())
+        return jsonify({"success": True, "message": f"Login password set for {vid}."})
 
     @app.route("/api/admin/shelters", methods=["POST"])
     @role_required("admin")

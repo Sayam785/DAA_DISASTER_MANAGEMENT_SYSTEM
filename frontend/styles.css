@@ -154,6 +154,12 @@ input:focus, select:focus, textarea:focus { outline: none; border-color: var(--p
 .facility-card.full { border-top-color: var(--warning); } .facility-card.closed { border-top-color: var(--danger); opacity: 0.8; }
 .unit-card { background: var(--subtle); border: 1px solid var(--border); border-top: 3px solid var(--success); border-radius: 7px; padding: 10px 12px; font-size: 12.2px; }
 .unit-card.busy { border-top-color: var(--warning); }
+.chip-grid { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 4px; }
+.sup-chip { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; padding: 4px 9px; border-radius: 6px; background: var(--subtle); border: 1px solid var(--border); cursor: pointer; }
+.sup-chip input { width: auto; margin: 0; }
+.ds-row { padding: 8px 10px; border: 1px solid var(--border); border-radius: 6px; margin-bottom: 7px; cursor: pointer; background: var(--surface); }
+.ds-row:hover { background: var(--subtle); border-color: var(--border-blue); }
+.ds-row.selected { background: var(--primary-soft); border-color: var(--primary); }
 
 .guide-list { padding-left: 18px; margin: 6px 0 0; font-size: 12.6px; color: var(--text-2); }
 .guide-list li { margin-bottom: 8px; }
