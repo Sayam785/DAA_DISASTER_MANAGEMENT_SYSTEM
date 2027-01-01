@@ -121,11 +121,39 @@ class TestProductionDEOC(unittest.TestCase):
         mission = self.client.get("/api/volunteer-mission").get_json()
         self.assertGreaterEqual(len(mission["recommended_route"]["geometry"]), 1)
         self.assertEqual(self.client.post("/api/volunteer-stage", json={"stage": "OnScene"}).status_code, 200)
+        gps_r = self.client.post("/api/volunteer-gps", json={"lat": 30.3285, "lon": 78.0462})
+        self.assertEqual(gps_r.status_code, 200)
+        self.assertAlmostEqual(gps_r.get_json()["gps"]["lat"], 30.3285, places=4)
 
-        # 9. Admin resolves and exports CSV
+        # 9. Admin inspects live GPS + active route on map, tests road-closure impact warning, audit search & directory deletes
         self.client.post("/api/logout")
         self.client.post("/api/login", json={"username": "ddmo_admin", "password": "StrongPassword99", "expected_role": "admin"})
+        md_live = self.client.get("/api/map-data").get_json()
+        tracked = next(v for v in md_live["volunteers"] if v["id"] == assigned_vid)
+        self.assertTrue(tracked["is_live_gps"])
+        self.assertTrue(tracked["has_login"])
+        self.assertIsNotNone(tracked["active_route"])
+
+        # Blocking a road checks active missions and returns impact_warning (reopen right after)
+        edges = md_live["graph"]["edges"]
+        e0 = edges[0]
+        br = self.client.post("/api/block-road", json={"from": e0["from"], "to": e0["to"], "reason": "Test hazard"})
+        self.assertEqual(br.status_code, 200)
+        self.assertIn("impact_warning", br.get_json())
+        self.assertEqual(self.client.post("/api/unblock-road", json={"from": e0["from"], "to": e0["to"]}).status_code, 200)
+
+        # Deleting a deployed unit is rejected (409)
+        self.assertEqual(self.client.delete(f"/api/admin/responders/{assigned_vid}").status_code, 409)
+
+        # Audit search returns matching live GPS event
+        aud = self.client.get("/api/admin/audit-logs?q=live+gps&limit=50").get_json()
+        self.assertGreaterEqual(len(aud), 1)
+
+        # 10. Resolve incident, delete idle unit + facility, verify CSV export
         self.assertEqual(self.client.post("/api/resolve", json={"disaster_id": did, "closure_notes": "Road cleared and injured shifted to Doon Hospital."}).status_code, 200)
+        self.assertEqual(self.client.delete("/api/admin/responders/unit-01").status_code, 200)
+        sh_id = self.client.get("/api/admin/directory").get_json()["shelters"][0]["id"]
+        self.assertEqual(self.client.delete(f"/api/admin/shelters/{sh_id}").status_code, 200)
         csv_resp = self.client.get("/api/admin/export-csv")
         self.assertEqual(csv_resp.status_code, 200)
         self.assertIn("Case ID", csv_resp.data.decode("utf-8-sig"))

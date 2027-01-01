@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>District Emergency Operations Center</title>
   <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
-  <link rel="stylesheet" href="styles.css?v=5.2">
+  <link rel="stylesheet" href="styles.css?v=5.4">
 </head>
 <body>
   <!-- Official Navy Masthead -->
@@ -259,6 +259,19 @@
             </div>
           </div>
         </div>
+        <div class="filter-bar mb-10">
+          <input id="a-q-search" type="search" placeholder="Search case ID, category, area, reporter, or description..." class="filter-search">
+          <select id="a-q-status" class="w-auto">
+            <option value="">All Statuses</option>
+            <option value="Pending">Pending</option>
+            <option value="Verified">Verified</option>
+            <option value="InProgress">InProgress</option>
+            <option value="OnScene">OnScene</option>
+            <option value="Resolved">Resolved</option>
+            <option value="Rejected">Rejected</option>
+          </select>
+          <span class="badge b-info" id="a-q-count">0 cases</span>
+        </div>
         <div id="a-disaster-list"></div>
       </section>
 
@@ -269,18 +282,30 @@
             <label class="check-inline"><input type="checkbox" id="chk-shelters" checked> Hospitals &amp; Staging</label>
             <label class="check-inline"><input type="checkbox" id="chk-essential"> Essential Corridors</label>
             <label class="check-inline"><input type="checkbox" id="chk-single" checked> Single-Access Roads</label>
+            <label class="check-inline"><input type="checkbox" id="chk-autorefresh"> Auto-Refresh (10s)</label>
             <button type="button" class="btn btn-secondary btn-sm" id="a-refresh-map">Refresh</button>
           </div>
         </div>
-        <p class="small muted mb-10">Roads follow real Dehradun street geometry. Click any road corridor on the map to mark it closed or reopened.</p>
+        <p class="small muted mb-10">Roads follow real Dehradun street geometry. Click any road corridor on the map to close or reopen it, or select a unit on the right to focus its location and active route.</p>
         <div class="legend mb-10">
           <span><i style="background:#b91c1c"></i>Active Case / Closed Road</span>
-          <span><i style="background:#047857"></i>Hospital / Staging / Essential Corridor</span>
-          <span><i style="background:#1a56db"></i>Available Unit</span>
-          <span><i style="background:#b45309"></i>Deployed Unit / Single-Access Road</span>
+          <span><i style="background:#047857"></i>Hospital / Staging / Essential</span>
+          <span><i style="background:#1a56db"></i>Available Unit / Active Route</span>
+          <span><i style="background:#b45309"></i>Deployed Unit / Single-Access</span>
+          <span><i style="background:#0284c7"></i>Live GPS Signal</span>
           <span><i style="background:#64748b"></i>Open Arterial Road</span>
         </div>
-        <div id="main-map" class="map-box"></div>
+        <div class="map-layout">
+          <div id="main-map" class="map-box"></div>
+          <aside class="card unit-tracker">
+            <div class="row-between mb-10">
+              <h3>Live Unit Tracking</h3>
+              <span class="badge b-info" id="map-unit-count">0 units</span>
+            </div>
+            <p class="tiny muted mb-10" id="map-sync-note">Click any unit to zoom and inspect its live route.</p>
+            <div id="map-unit-list" class="tracker-list"></div>
+          </aside>
+        </div>
       </section>
 
       <section class="panel" id="panel-a-planner">
@@ -401,6 +426,43 @@
               <button type="submit" class="btn btn-primary btn-sm">Add Facility</button>
               <p class="msg" id="ms-msg"></p>
             </form>
+            <hr class="sep">
+            <h3 id="a-facility-heading">Registered Facilities</h3>
+            <div id="a-facility-list" class="facility-dir-list"></div>
+          </div>
+        </div>
+        <div class="two-col mb-14">
+          <div class="card">
+            <h3>Add District Area</h3>
+            <form id="m-loc-form">
+              <div class="two-col-tight">
+                <div class="fg"><label for="ml-name">Area Name</label><input id="ml-name" required maxlength="60" placeholder="e.g. Patel Nagar"></div>
+                <div class="fg"><label for="ml-zone">Zone Code</label><input id="ml-zone" maxlength="16" placeholder="e.g. DDN-SW"></div>
+              </div>
+              <div class="two-col-tight">
+                <div class="fg"><label for="ml-lat">Latitude</label><input id="ml-lat" type="number" step="0.000001" required placeholder="30.3055"></div>
+                <div class="fg"><label for="ml-lon">Longitude</label><input id="ml-lon" type="number" step="0.000001" required placeholder="78.0150"></div>
+              </div>
+              <div class="fg"><label for="ml-landmark">Key Landmark (optional)</label><input id="ml-landmark" maxlength="120" placeholder="Nearest chowk or government landmark"></div>
+              <button type="submit" class="btn btn-primary btn-sm">Add Area</button>
+              <p class="msg" id="ml-msg"></p>
+            </form>
+          </div>
+          <div class="card">
+            <h3 id="a-roads-heading">Add or Update Road Corridor</h3>
+            <form id="m-road-form">
+              <div class="two-col-tight">
+                <div class="fg"><label for="mr-a">Area A</label><select id="mr-a" required></select></div>
+                <div class="fg"><label for="mr-b">Area B</label><select id="mr-b" required></select></div>
+              </div>
+              <div class="fg"><label for="mr-name">Road Name</label><input id="mr-name" required maxlength="80" placeholder="e.g. GMS Link Road"></div>
+              <div class="two-col-tight">
+                <div class="fg"><label for="mr-dist">Distance (km)</label><input id="mr-dist" type="number" step="0.01" min="0.1" required placeholder="2.4"></div>
+                <div class="fg"><label for="mr-min">Typical Drive (min)</label><input id="mr-min" type="number" step="0.1" min="1" placeholder="Auto"></div>
+              </div>
+              <button type="submit" class="btn btn-primary btn-sm">Save Road Corridor</button>
+              <p class="msg" id="mr-msg"></p>
+            </form>
           </div>
         </div>
         <div class="card">
@@ -416,7 +478,15 @@
       <section class="panel" id="panel-a-activity">
         <div class="page-head">
           <div><p class="eyebrow">Accountability &amp; Compliance</p><h1>Activity Log</h1></div>
-          <button type="button" class="btn btn-secondary btn-sm" id="a-refresh-audit">Refresh</button>
+          <div class="row-gap">
+            <input id="a-audit-search" type="search" placeholder="Search officer, action, reference..." class="w-auto">
+            <select id="a-audit-limit" style="width:110px;">
+              <option value="100" selected>Last 100</option>
+              <option value="250">Last 250</option>
+              <option value="500">Last 500</option>
+            </select>
+            <button type="button" class="btn btn-secondary btn-sm" id="a-refresh-audit">Refresh</button>
+          </div>
         </div>
         <div class="card">
           <p class="small muted mb-10">Chronological record of control-room actions, sign-ins, photo uploads, verifications, dispatches, and closures.</p>
@@ -438,7 +508,27 @@
     </div>
   </div>
 
+  <!-- Reusable In-App Confirmation / Input Dialog -->
+  <div class="modal-backdrop hidden" id="dlg-modal" role="dialog" aria-modal="true" aria-labelledby="dlg-title">
+    <div class="modal-card dlg-card">
+      <h3 id="dlg-title">Confirm Action</h3>
+      <p class="small muted mt-4 mb-12" id="dlg-message"></p>
+      <div class="fg hidden" id="dlg-input-wrap">
+        <label for="dlg-input" id="dlg-input-label">Value</label>
+        <input id="dlg-input" autocomplete="off">
+        <p class="msg err" id="dlg-err"></p>
+      </div>
+      <div class="row-gap mt-12" style="justify-content:flex-end;">
+        <button type="button" class="btn btn-secondary btn-sm" id="dlg-cancel">Cancel</button>
+        <button type="button" class="btn btn-primary btn-sm" id="dlg-ok">Confirm</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- In-App Toast Notifications -->
+  <div id="toast-wrap" class="toast-wrap" aria-live="polite"></div>
+
   <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
-  <script src="script.js?v=5.3"></script>
+  <script src="script.js?v=5.4"></script>
 </body>
 </html>

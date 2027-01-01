@@ -53,6 +53,19 @@ from unionfind_engine import build_connectivity_map, kruskal_mst
 
 _rate_lock = threading.Lock()
 _failed_logins: dict[str, deque[float]] = defaultdict(deque)
+_action_hits: dict[str, deque[float]] = defaultdict(deque)
+
+
+def _check_action_limit(bucket: str, limit: int = 10, window_s: float = 60.0) -> int:
+    now = time.time()
+    with _rate_lock:
+        q = _action_hits[bucket]
+        while q and now - q[0] > window_s:
+            q.popleft()
+        if len(q) >= limit:
+            return max(1, int(window_s - (now - q[0])))
+        q.append(now)
+    return 0
 
 EDITABLE_SETTINGS_KEYS = {
     "app_name", "region_name", "office_address", "tracking_prefix",
@@ -354,6 +367,9 @@ def create_app() -> Flask:
 
     @app.route("/api/register", methods=["POST"])
     def register():
+        wait_s = _check_action_limit(f"reg::{_client_ip()}", limit=10, window_s=60.0)
+        if wait_s > 0:
+            return jsonify({"success": False, "message": f"Too many registration attempts. Please wait {wait_s}s."}), 429
         d = request.get_json(silent=True) or {}
         u = str(d.get("username", "")).strip()
         p = str(d.get("password", ""))
@@ -471,6 +487,9 @@ def create_app() -> Flask:
     @app.route("/api/report", methods=["POST"])
     @role_required("user", "admin")
     def report_disaster():
+        wait_s = _check_action_limit(f"rep::{_client_ip()}::{session.get('username', '')}", limit=10, window_s=60.0)
+        if wait_s > 0:
+            return jsonify({"success": False, "error": f"Rate limit reached. Please wait {wait_s}s before filing another report."}), 429
         is_multipart = (request.content_type or "").lower().startswith("multipart/form-data")
         data = request.form if is_multipart else (request.get_json(silent=True) or {})
         files = request.files.getlist("photos") if is_multipart else []
@@ -691,6 +710,25 @@ def create_app() -> Flask:
             log_audit(conn, uname or "", role or "volunteer", "Location Updated", vid or "", f"Checked in at {loc}", _client_ip())
         return jsonify({"success": True, "location": loc, "message": f"Current area updated to {loc}."})
 
+    @app.route("/api/volunteer-gps", methods=["POST"])
+    @role_required("volunteer", "admin")
+    def vol_gps():
+        d = request.get_json(silent=True) or {}
+        try:
+            lat, lon = float(d["lat"]), float(d["lon"])
+        except (KeyError, TypeError, ValueError):
+            return jsonify({"success": False, "error": "Valid latitude and longitude required."}), 400
+        if not (-90 <= lat <= 90) or not (-180 <= lon <= 180):
+            return jsonify({"success": False, "error": "GPS coordinates out of range."}), 400
+        uname, role = current_user()
+        vid = str(d.get("volunteer_id", "")).strip() if role == "admin" else uname
+        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        with get_db(commit=True) as conn:
+            if conn.execute("UPDATE volunteers SET gps_lat = ?, gps_lon = ?, gps_updated_at = ? WHERE id = ?", (round(lat, 6), round(lon, 6), now, vid)).rowcount == 0:
+                return jsonify({"success": False, "error": "Unit not found."}), 404
+            log_audit(conn, uname or "", role or "volunteer", "Live GPS Updated", vid or "", f"{lat:.5f}, {lon:.5f}", _client_ip())
+        return jsonify({"success": True, "gps": {"lat": round(lat, 6), "lon": round(lon, 6), "timestamp": now}, "message": "Live GPS position shared with control room."})
+
     @app.route("/api/volunteer-update", methods=["POST"])
     @role_required("volunteer", "admin")
     def vol_update():
@@ -728,6 +766,8 @@ def create_app() -> Flask:
             settings = get_app_settings(conn)
             cats = list(get_disaster_categories(conn).keys())
             skills = list(get_skill_groups(conn).keys())
+            speed = get_setting_float(settings, "emergency_speed_kmh", 35.0)
+            dis_by_id: dict[int, dict[str, Any]] = {}
             disasters = []
             for r in conn.execute("SELECT * FROM disasters WHERE status NOT IN ('Resolved', 'Rejected')").fetchall():
                 item = serialize_disaster(r, conn, include_internal=True)
@@ -735,12 +775,33 @@ def create_app() -> Flask:
                 if c:
                     item["lat"], item["lon"] = c["lat"], c["lon"]
                     disasters.append(item)
+                    dis_by_id[item["id"]] = item
             volunteers = []
             for r in conn.execute("SELECT * FROM volunteers ORDER BY id").fetchall():
-                item = serialize_volunteer(r)
-                c = graph.get_coordinates(item["location"])
-                if c:
-                    item["lat"], item["lon"] = c["lat"], c["lon"]
+                item = serialize_volunteer(r, conn)
+                if item["gps"]:
+                    item["lat"], item["lon"] = item["gps"]["lat"], item["gps"]["lon"]
+                    item["is_live_gps"] = True
+                else:
+                    c = graph.get_coordinates(item["location"])
+                    if c:
+                        item["lat"], item["lon"] = c["lat"], c["lon"]
+                        item["is_live_gps"] = False
+                if item.get("assigned_to") and item["assigned_to"] in dis_by_id:
+                    tgt = dis_by_id[item["assigned_to"]]
+                    rt = find_shortest_path(graph, item["location"], tgt["location"], blocked_edges=blocked, speed_kmh=speed)
+                    item["active_route"] = {
+                        "target_code": tgt["tracking_code"],
+                        "target_area": tgt["location"],
+                        "distance_km": rt.get("distance_km"),
+                        "eta_minutes": rt.get("eta_minutes"),
+                        "geometry": rt.get("geometry") or [],
+                        "directions": rt.get("directions") or [],
+                        "error": rt.get("error"),
+                    }
+                else:
+                    item["active_route"] = None
+                if "lat" in item:
                     volunteers.append(item)
             shelters = []
             for r in conn.execute("SELECT * FROM shelters ORDER BY kind, name").fetchall():
@@ -811,12 +872,6 @@ def create_app() -> Flask:
             "facilities_summary": [{"name": s["name"], "occupied": s["occupied"], "capacity": s["capacity"], "occupancy_pct": s["occupancy_pct"]} for s in sh_rows],
             "recent_audit": recent_audit,
         })
-
-    @app.route("/api/volunteers")
-    @role_required("admin")
-    def list_volunteers():
-        with get_db() as conn:
-            return jsonify([serialize_volunteer(r) for r in conn.execute("SELECT * FROM volunteers ORDER BY id").fetchall()])
 
     @app.route("/api/verify", methods=["POST"])
     @role_required("admin")
@@ -1171,9 +1226,22 @@ def create_app() -> Flask:
                 return jsonify({"success": False, "error": "No direct road connects those areas."}), 400
             if conn.execute("SELECT 1 FROM blocked_roads WHERE loc_a = ? AND loc_b = ?", (u, v)).fetchone():
                 return jsonify({"success": False, "error": "Road is already marked closed."}), 409
+            before_blocked = get_blocked_edges(conn)
             conn.execute("INSERT INTO blocked_roads (loc_a, loc_b, blocked_by, reason, blocked_at) VALUES (?, ?, ?, ?, ?)", (u, v, uname, reason, now))
+            after_blocked = before_blocked + [(u, v)]
+            affected = []
+            for row in conn.execute(
+                "SELECT v.id, v.name, v.location AS vloc, d.tracking_code, d.location AS dloc FROM volunteers v JOIN disasters d ON d.id = v.assigned_to WHERE v.is_available = 0 AND d.status NOT IN ('Resolved','Rejected')"
+            ).fetchall():
+                r_before = find_shortest_path(graph, row["vloc"], row["dloc"], blocked_edges=before_blocked)
+                r_after = find_shortest_path(graph, row["vloc"], row["dloc"], blocked_edges=after_blocked)
+                if r_after.get("error"):
+                    affected.append(f"{row['id']} ({row['tracking_code']}): NO OPEN ROUTE")
+                elif r_after.get("path") != r_before.get("path"):
+                    affected.append(f"{row['id']} ({row['tracking_code']}): detoured to {r_after['distance_km']} km")
             log_audit(conn, uname or "", "admin", "Road Closed", f"{u} – {v}", reason, _client_ip())
-        return jsonify({"success": True, "message": f"Marked {u} – {v} closed. Routes will detour automatically."})
+        warn = (" Active mission impact: " + "; ".join(affected)) if affected else ""
+        return jsonify({"success": True, "impact_warning": warn.strip(), "message": f"Marked {u} – {v} closed.{warn}"})
 
     @app.route("/api/unblock-road", methods=["POST"])
     @role_required("admin")
@@ -1197,8 +1265,9 @@ def create_app() -> Flask:
                 "settings": [dict(r) for r in conn.execute("SELECT key, value, description FROM app_settings ORDER BY key").fetchall()],
                 "locations": get_locations(conn),
                 "skill_groups": list(get_skill_groups(conn).values()),
-                "volunteers": [serialize_volunteer(r) for r in conn.execute("SELECT * FROM volunteers ORDER BY id").fetchall()],
+                "volunteers": [serialize_volunteer(r, conn) for r in conn.execute("SELECT * FROM volunteers ORDER BY id").fetchall()],
                 "shelters": [serialize_shelter(r) for r in conn.execute("SELECT * FROM shelters ORDER BY kind, name").fetchall()],
+                "roads": [dict(r) for r in conn.execute("SELECT loc_a, loc_b, road_name, distance_km, typical_min FROM roads ORDER BY loc_a, loc_b").fetchall()],
             })
 
     @app.route("/api/admin/settings", methods=["POST"])
@@ -1339,11 +1408,53 @@ def create_app() -> Flask:
         return jsonify({"success": True, "message": f"Saved road {u} – {v}."}), 201
 
     # ---- Activity Log & CSV Situation Report ----
+    @app.route("/api/admin/responders/<vid>", methods=["DELETE"])
+    @role_required("admin")
+    def delete_responder(vid: str):
+        uname, _ = current_user()
+        with get_db(commit=True) as conn:
+            row = conn.execute("SELECT is_available, name FROM volunteers WHERE id = ?", (vid,)).fetchone()
+            if not row:
+                return jsonify({"success": False, "error": "Unit not found."}), 404
+            if not row["is_available"]:
+                return jsonify({"success": False, "error": "Recall this unit from its active mission before deleting."}), 409
+            conn.execute("DELETE FROM volunteers WHERE id = ?", (vid,))
+            conn.execute("DELETE FROM users WHERE username = ? AND role = 'volunteer'", (vid,))
+            log_audit(conn, uname or "", "admin", "Unit Removed", vid, row["name"], _client_ip())
+        return jsonify({"success": True, "message": f"Removed unit {vid}."})
+
+    @app.route("/api/admin/shelters/<int:sid>", methods=["DELETE"])
+    @role_required("admin")
+    def delete_shelter(sid: int):
+        uname, _ = current_user()
+        with get_db(commit=True) as conn:
+            row = conn.execute("SELECT name FROM shelters WHERE id = ?", (sid,)).fetchone()
+            if not row:
+                return jsonify({"success": False, "error": "Facility not found."}), 404
+            conn.execute("DELETE FROM shelters WHERE id = ?", (sid,))
+            log_audit(conn, uname or "", "admin", "Facility Removed", row["name"], "", _client_ip())
+        return jsonify({"success": True, "message": f"Removed {row['name']}."})
+
     @app.route("/api/admin/audit-logs")
     @role_required("admin")
     def audit_logs():
+        q = request.args.get("q", "").strip().lower()
+        try:
+            limit = max(20, min(500, int(request.args.get("limit", "100"))))
+        except ValueError:
+            limit = 100
         with get_db() as conn:
-            return jsonify([dict(r) for r in conn.execute("SELECT id, actor, actor_role, action, target, details, ip_address, created_at FROM audit_logs ORDER BY id DESC LIMIT 100").fetchall()])
+            if q:
+                like = f"%{q}%"
+                rows = conn.execute(
+                    "SELECT id, actor, actor_role, action, target, details, ip_address, created_at FROM audit_logs "
+                    "WHERE LOWER(actor) LIKE ? OR LOWER(action) LIKE ? OR LOWER(target) LIKE ? OR LOWER(details) LIKE ? "
+                    "ORDER BY id DESC LIMIT ?",
+                    (like, like, like, like, limit),
+                ).fetchall()
+            else:
+                rows = conn.execute("SELECT id, actor, actor_role, action, target, details, ip_address, created_at FROM audit_logs ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+        return jsonify([dict(r) for r in rows])
 
     @app.route("/api/admin/export-csv")
     @role_required("admin")

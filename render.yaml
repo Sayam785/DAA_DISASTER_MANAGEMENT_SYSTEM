@@ -1,0 +1,18 @@
+services:
+  - type: web
+    name: dehradun-deoc-resqflow
+    runtime: python
+    buildCommand: pip install -r requirements.txt
+    startCommand: gunicorn wsgi:app --bind 0.0.0.0:$PORT --workers 2 --threads 4 --timeout 60
+    healthCheckPath: /api/health
+    envVars:
+      - key: FLASK_SECRET_KEY
+        generateValue: true
+      - key: SESSION_COOKIE_SECURE
+        value: "true"
+      - key: MAX_UPLOAD_MB
+        value: "5"
+      - key: RESQFLOW_DB_PATH
+        value: /opt/render/project/src/data/resqflow.db
+      - key: RESQFLOW_UPLOAD_DIR
+        value: /opt/render/project/src/data/uploads

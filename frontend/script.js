@@ -1,11 +1,11 @@
-/* ResQFlow Production Frontend — Real Dehradun Street Routing, Zero Jargon, First-Run Setup */
+/* ResQFlow Production Frontend — Live Unit Tracking, Real Dehradun Routing, Zero Native Dialogs */
 (async function () {
   const $ = (id) => document.getElementById(id);
   const esc = (v) => String(v == null ? "" : v).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 
   let cfg = null, user = null, loginRole = "user", isRegister = false;
   let portalMeta = null, mapData = null, adminDisasters = [];
-  let mainMap = null, mainLayers = [];
+  let mainMap = null, mainLayers = [], selectedUnitId = null, autoRefreshTimer = null;
   let plannerMap = null, plannerLayers = [];
   let dsMap = null, dsLayers = [], dsOptions = [], dsIncident = null;
   let volMap = null;
@@ -54,6 +54,66 @@
     el.textContent = text || "";
     el.className = "msg " + (ok ? "ok" : "err");
   }
+
+  function toast(text, tone = "info", ms = 4200) {
+    const wrap = $("toast-wrap"); if (!wrap || !text) return;
+    const el = document.createElement("div");
+    el.className = `toast ${tone}`;
+    el.textContent = text;
+    wrap.appendChild(el);
+    setTimeout(() => el.remove(), ms);
+  }
+
+  // ---- Reusable Custom Modal Dialog (replaces alert / confirm / prompt) ----
+  let dlgResolve = null;
+  function closeDlg(result) {
+    $("dlg-modal").classList.add("hidden");
+    const fn = dlgResolve; dlgResolve = null;
+    if (fn) fn(result);
+  }
+  function openConfirm({ title, message, confirmLabel = "Confirm", danger = false }) {
+    return new Promise((resolve) => {
+      dlgResolve = resolve;
+      $("dlg-title").textContent = title;
+      $("dlg-message").textContent = message;
+      $("dlg-input-wrap").classList.add("hidden");
+      $("dlg-err").textContent = "";
+      $("dlg-ok").textContent = confirmLabel;
+      $("dlg-ok").className = "btn btn-sm " + (danger ? "btn-danger" : "btn-primary");
+      $("dlg-modal").classList.remove("hidden");
+      $("dlg-ok").focus();
+    });
+  }
+  function openPrompt({ title, message, label, placeholder = "", defaultValue = "", type = "text", minLen = 1, confirmLabel = "Submit" }) {
+    return new Promise((resolve) => {
+      dlgResolve = (okVal) => resolve(okVal);
+      $("dlg-title").textContent = title;
+      $("dlg-message").textContent = message || "";
+      $("dlg-input-wrap").classList.remove("hidden");
+      $("dlg-input-label").textContent = label || "Value";
+      const inp = $("dlg-input");
+      inp.type = type; inp.placeholder = placeholder; inp.value = defaultValue;
+      inp.dataset.minLen = String(minLen);
+      $("dlg-err").textContent = "";
+      $("dlg-ok").textContent = confirmLabel;
+      $("dlg-ok").className = "btn btn-primary btn-sm";
+      $("dlg-modal").classList.remove("hidden");
+      setTimeout(() => inp.focus(), 20);
+    });
+  }
+  $("dlg-cancel").addEventListener("click", () => closeDlg(null));
+  $("dlg-modal").addEventListener("click", (e) => { if (e.target === $("dlg-modal")) closeDlg(null); });
+  $("dlg-ok").addEventListener("click", () => {
+    if ($("dlg-input-wrap").classList.contains("hidden")) { closeDlg(true); return; }
+    const val = $("dlg-input").value.trim();
+    const minLen = Number($("dlg-input").dataset.minLen || "1");
+    if (val.length < minLen) {
+      $("dlg-err").textContent = `Enter at least ${minLen} character${minLen === 1 ? "" : "s"}.`;
+      return;
+    }
+    closeDlg($("dlg-input").type === "password" ? $("dlg-input").value : val);
+  });
+  $("dlg-input").addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); $("dlg-ok").click(); } });
 
   function applyConfig(c) {
     cfg = c;
@@ -149,8 +209,22 @@
     if (ok && data.success) showApp({ username: data.username, role: data.role, full_name: data.full_name });
     else msg("auth-msg", data.message || "Sign in failed.", false);
   });
-  $("logout-btn").addEventListener("click", async () => { await api("/api/logout", { method: "POST" }); location.reload(); });
+  $("logout-btn").addEventListener("click", async () => { stopAutoRefresh(); await api("/api/logout", { method: "POST" }); location.reload(); });
   $("menu-btn").addEventListener("click", () => $("sidebar").classList.toggle("open"));
+
+  // ---- Auto-refresh timer for Live Map ----
+  function stopAutoRefresh() {
+    if (autoRefreshTimer) { clearInterval(autoRefreshTimer); autoRefreshTimer = null; }
+  }
+  function syncAutoRefresh() {
+    stopAutoRefresh();
+    if ($("chk-autorefresh") && $("chk-autorefresh").checked && user && user.role === "admin" && $("panel-a-map").classList.contains("active")) {
+      autoRefreshTimer = setInterval(async () => {
+        const res = await api("/api/map-data");
+        if (res.ok) { mapData = res.data; renderMainMap(false); }
+      }, 10000);
+    }
+  }
 
   // ---- Workspace ----
   function showApp(u) {
@@ -173,7 +247,8 @@
   function switchPanel(id) {
     document.querySelectorAll("#main-nav .nav-item").forEach((b) => b.classList.toggle("active", b.getAttribute("data-panel") === id));
     document.querySelectorAll(".panel").forEach((p) => p.classList.toggle("active", p.id === "panel-" + id));
-    if (id === "a-map") { ensureMainMap(); renderMainMap(); setTimeout(() => mainMap.invalidateSize(), 120); }
+    if (id === "a-map") { ensureMainMap(); renderMainMap(false); setTimeout(() => mainMap.invalidateSize(), 120); }
+    syncAutoRefresh();
     if (id === "a-dispatch") { setTimeout(() => { if (dsMap) dsMap.invalidateSize(); loadDispatchSupport(); }, 80); }
     if (id === "a-planner") { ensurePlannerMap(); setTimeout(() => plannerMap.invalidateSize(), 120); }
     if (id === "a-directory") loadDirectory();
@@ -272,7 +347,13 @@
       </div>`;
     }).join("");
     bindThumbs(box, evAll);
-    box.querySelectorAll("[data-c-del]").forEach((b) => b.addEventListener("click", async () => { await api("/api/delete-disaster", { method: "POST", body: JSON.stringify({ disaster_id: Number(b.getAttribute("data-c-del")) }) }); loadCitizenReports(); }));
+    box.querySelectorAll("[data-c-del]").forEach((b) => b.addEventListener("click", async () => {
+      const yes = await openConfirm({ title: "Cancel Report", message: "Cancel this pending report? Attached photos will be removed.", confirmLabel: "Cancel Report", danger: true });
+      if (!yes) return;
+      const r = await api("/api/delete-disaster", { method: "POST", body: JSON.stringify({ disaster_id: Number(b.getAttribute("data-c-del")) }) });
+      toast(r.data.message || r.data.error, r.ok ? "ok" : "err");
+      loadCitizenReports();
+    }));
   }
   async function loadCitizenShelters() {
     const o = $("c-shelter-origin").value || "";
@@ -291,12 +372,28 @@
     Array.from($("cr-photos").files || []).forEach((f) => fd.append("photos", f));
     const { ok, data } = await api("/api/report", { method: "POST", body: fd });
     msg("cr-msg", data.message || data.error, ok && data.success);
-    if (ok && data.success) { $("c-report-form").reset(); $("cr-photo-preview").innerHTML = ""; loadCitizenReports(); }
+    if (ok && data.success) { toast(data.message, "ok"); $("c-report-form").reset(); $("cr-photo-preview").innerHTML = ""; loadCitizenReports(); }
   });
   $("c-refresh-reports").addEventListener("click", loadCitizenReports);
   $("c-find-shelters").addEventListener("click", loadCitizenShelters);
 
   // ---- Field Unit ----
+  function shareLiveGps(msgId) {
+    if (!navigator.geolocation) { msg(msgId, "Browser GPS is not available on this device.", false); return; }
+    msg(msgId, "Acquiring GPS coordinates...", true);
+    navigator.geolocation.getCurrentPosition(
+      async (pos) => {
+        const { latitude: lat, longitude: lon } = pos.coords;
+        const r = await api("/api/volunteer-gps", { method: "POST", body: JSON.stringify({ lat, lon }) });
+        msg(msgId, r.ok ? `Live GPS shared (${lat.toFixed(5)}, ${lon.toFixed(5)}).` : (r.data.error || "Could not share GPS."), r.ok);
+        toast(r.ok ? "Live GPS location updated on control-room map." : (r.data.error || "GPS update failed."), r.ok ? "ok" : "err");
+        if (r.ok) setTimeout(loadVolunteerMission, 300);
+      },
+      (err) => msg(msgId, `Location access denied or unavailable (${err.message}).`, false),
+      { enableHighAccuracy: true, timeout: 10000 }
+    );
+  }
+
   async function loadVolunteerAll() {
     const m = await api("/api/portal-meta");
     if (m.ok) {
@@ -318,11 +415,15 @@
     const box = $("v-mission-content");
     if (!ok) { box.innerHTML = `<div class="card muted">${esc(data.error || "Unavailable.")}</div>`; return; }
     const locOpts = (data.available_locations || []).map((l) => `<option value="${esc(l)}"${l === data.location ? " selected" : ""}>${esc(l)}</option>`).join("");
+    const gpsNote = data.gps ? `Last GPS: <strong>${data.gps.lat}, ${data.gps.lon}</strong> (${esc(data.gps.timestamp)})` : "No live GPS fix shared yet (using base area).";
     if (!data.disaster_details) {
       box.innerHTML = `<div class="page-head"><div><p class="eyebrow">Field Unit</p><h1>${esc(data.name)} — Standby</h1></div></div>
-        <div class="card"><p class="muted small mb-12">No active mission assigned. Keep your current area updated so the control room can dispatch accurately.</p>
-        <div class="row-gap"><select id="v-checkin-loc" class="w-auto">${locOpts}</select><button type="button" class="btn btn-primary btn-sm" id="v-checkin-btn">Update Current Area</button></div><p class="msg" id="v-checkin-msg"></p></div>`;
+        <div class="card"><p class="muted small mb-12">No active mission assigned. Keep your current area or live GPS updated so the control room can track and dispatch you accurately.</p>
+        <div class="row-gap mb-10"><select id="v-checkin-loc" class="w-auto">${locOpts}</select><button type="button" class="btn btn-primary btn-sm" id="v-checkin-btn">Update Current Area</button><button type="button" class="btn btn-secondary btn-sm" id="v-gps-btn">Share Live GPS</button></div>
+        <div class="tiny muted">${gpsNote}</div>
+        <p class="msg" id="v-checkin-msg"></p></div>`;
       $("v-checkin-btn").addEventListener("click", async () => { const r = await api("/api/volunteer-location", { method: "POST", body: JSON.stringify({ location: $("v-checkin-loc").value }) }); msg("v-checkin-msg", r.data.message || r.data.error, r.ok); if (r.ok) loadVolunteerMission(); });
+      $("v-gps-btn").addEventListener("click", () => shareLiveGps("v-checkin-msg"));
       return;
     }
     const d = data.disaster_details, rt = data.recommended_route || {}, shs = data.nearest_shelters || [];
@@ -339,7 +440,8 @@
           </div>
           <div class="callout ${rt.error ? "callout-warn" : "callout-ok"} small mb-12">${rt.error ? esc(rt.error) : `<strong>Recommended Route (${rt.distance_km} km · ~${rt.eta_minutes} min):</strong> ${esc(via || (rt.path || []).join(" → "))}`}</div>
           <div id="vol-map" class="map-box-sm mb-12"></div>
-          <div class="row-gap"><select id="v-checkin-loc" class="w-auto">${locOpts}</select><button type="button" class="btn btn-secondary btn-sm" id="v-checkin-btn">Update My Area</button></div>
+          <div class="row-gap mb-10"><select id="v-checkin-loc" class="w-auto">${locOpts}</select><button type="button" class="btn btn-secondary btn-sm" id="v-checkin-btn">Update My Area</button><button type="button" class="btn btn-primary btn-sm" id="v-gps-btn">Share Live GPS</button></div>
+          <div class="tiny muted">${gpsNote}</div>
           <p class="msg" id="v-stage-msg"></p>
           <hr class="sep"><h3>Scene Photos</h3>${renderPhotos(d.evidence)}
         </div>
@@ -352,6 +454,7 @@
     bindThumbs(box, d.evidence);
     box.querySelectorAll("[data-v-stage]").forEach((b) => b.addEventListener("click", async () => { const r = await api("/api/volunteer-stage", { method: "POST", body: JSON.stringify({ stage: b.getAttribute("data-v-stage") }) }); msg("v-stage-msg", r.data.message || r.data.error, r.ok); if (r.ok) setTimeout(loadVolunteerMission, 300); }));
     $("v-checkin-btn").addEventListener("click", async () => { const r = await api("/api/volunteer-location", { method: "POST", body: JSON.stringify({ location: $("v-checkin-loc").value }) }); msg("v-stage-msg", r.data.message || r.data.error, r.ok); if (r.ok) setTimeout(loadVolunteerMission, 300); });
+    $("v-gps-btn").addEventListener("click", () => shareLiveGps("v-stage-msg"));
     $("v-ev-upload").addEventListener("click", async () => { const fd = new FormData(); fd.append("caption", $("v-ev-cap").value); Array.from($("v-ev-files").files || []).forEach((f) => fd.append("photos", f)); const r = await api(`/api/incidents/${d.id}/evidence`, { method: "POST", body: fd }); msg("v-ev-msg", r.data.message || r.data.error, r.ok); if (r.ok) setTimeout(loadVolunteerMission, 300); });
     $("v-send-upd").addEventListener("click", async () => { const r = await api("/api/volunteer-update", { method: "POST", body: JSON.stringify({ disaster_id: d.id, priority: $("v-prio").value, description: $("v-upd-txt").value }) }); msg("v-upd-msg", r.data.message || r.data.error, r.ok); if (r.ok) $("v-upd-txt").value = ""; });
 
@@ -361,7 +464,7 @@
         volMap = L.map("vol-map").setView(rt.geometry[0], cfg ? cfg.default_map_zoom : 12);
         L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", { attribution: "© OpenStreetMap contributors", maxZoom: 18 }).addTo(volMap);
         const line = L.polyline(rt.geometry, { color: "#1a56db", weight: 5, opacity: 0.9 }).addTo(volMap);
-        (rt.coordinates || []).forEach((p, idx, arr) => L.circleMarker([p.lat, p.lon], { radius: idx === arr.length - 1 ? 8 : 5, color: idx === arr.length - 1 ? "#b91c1c" : "#1a56db", fillColor: "#fff", fillOpacity: 1, weight: 2 }).bindTooltip(p.name, { permanent: true, direction: "top", offset: [0, -6], className: "node-label" }).addTo(volMap));
+        (rt.coordinates || []).forEach((p, idx, arr) => L.circleMarker([p.lat, p.lon], { radius: idx === arr.length - 1 ? 8 : 5, color: idx === arr.length - 1 ? "#b91c1c" : "#1a56db", fillColor: "#fff", fillOpacity: 1, weight: 2 }).bindTooltip(esc(p.name), { permanent: true, direction: "top", offset: [0, -6], className: "node-label" }).addTo(volMap));
         volMap.fitBounds(line.getBounds(), { padding: [30, 30] });
       }, 60);
     }
@@ -376,7 +479,7 @@
     populateAdminSelects(); renderIncidentQueue();
     if (alRes.ok) renderAdminAlerts(alRes.data);
     if (shRes.ok) renderShelterMgr(shRes.data);
-    if (mainMap) renderMainMap();
+    if (mainMap) renderMainMap(false);
     if ($("panel-a-dispatch").classList.contains("active")) loadDispatchSupport();
   }
 
@@ -388,14 +491,14 @@
     ensureDsMap();
     dsLayers.forEach((l) => dsMap.removeLayer(l)); dsLayers = [];
     document.querySelectorAll(".ds-row").forEach((el) => el.classList.toggle("selected", el.getAttribute("data-ds-id") === opt.id));
-    if ($("a-vol").querySelector(`option[value="${opt.id}"]`)) $("a-vol").value = opt.id;
+    if ($("a-vol").querySelector(`option[value="${CSS.escape(opt.id)}"]`)) $("a-vol").value = opt.id;
 
     if (opt.geometry && opt.geometry.length >= 2) {
       const routeLine = L.polyline(opt.geometry, { color: "#1a56db", weight: 5, opacity: 0.92 }).addTo(dsMap);
       dsLayers.push(routeLine);
-      dsLayers.push(L.circleMarker(opt.geometry[0], { radius: 7, color: "#fff", fillColor: "#047857", fillOpacity: 1, weight: 2 }).bindTooltip(`${opt.name} (${opt.base_area})`, { permanent: true, direction: "top", offset: [0, -6], className: "node-label" }).addTo(dsMap));
+      dsLayers.push(L.circleMarker(opt.geometry[0], { radius: 7, color: "#fff", fillColor: "#047857", fillOpacity: 1, weight: 2 }).bindTooltip(`${esc(opt.name)} (${esc(opt.base_area)})`, { permanent: true, direction: "top", offset: [0, -6], className: "node-label" }).addTo(dsMap));
       const incPt = opt.geometry[opt.geometry.length - 1];
-      dsLayers.push(L.circleMarker(incPt, { radius: 9, color: "#fff", fillColor: "#b91c1c", fillOpacity: 1, weight: 2 }).bindTooltip(`${dsIncident.tracking_code} (${dsIncident.incident_area})`, { permanent: true, direction: "top", offset: [0, -6], className: "node-label" }).addTo(dsMap));
+      dsLayers.push(L.circleMarker(incPt, { radius: 9, color: "#fff", fillColor: "#b91c1c", fillOpacity: 1, weight: 2 }).bindTooltip(`${esc(dsIncident.tracking_code)} (${esc(dsIncident.incident_area)})`, { permanent: true, direction: "top", offset: [0, -6], className: "node-label" }).addTo(dsMap));
       dsMap.fitBounds(routeLine.getBounds(), { padding: [36, 36] });
     }
     const via = (opt.directions || []).map((s) => `${s.road_name} (${s.distance_km} km)`).join(" → ");
@@ -479,9 +582,21 @@
 
   function renderIncidentQueue() {
     const box = $("a-disaster-list");
-    if (!adminDisasters.length) { box.innerHTML = '<div class="card muted">No emergency reports have been filed yet. New citizen submissions will appear here automatically.</div>'; return; }
+    const q = ($("a-q-search") ? $("a-q-search").value : "").trim().toLowerCase();
+    const st = $("a-q-status") ? $("a-q-status").value : "";
+    const filtered = adminDisasters.filter((d) => {
+      if (st && d.status !== st) return false;
+      if (!q) return true;
+      const hay = `${d.tracking_code} ${d.type} ${d.location} ${d.description} ${d.reported_by}`.toLowerCase();
+      return hay.includes(q);
+    });
+    if ($("a-q-count")) $("a-q-count").textContent = `${filtered.length} case${filtered.length === 1 ? "" : "s"}`;
+    if (!filtered.length) {
+      box.innerHTML = `<div class="card muted">${adminDisasters.length ? "No cases match your search/filter." : "No emergency reports have been filed yet. New citizen submissions will appear here automatically."}</div>`;
+      return;
+    }
     const evAll = [];
-    box.innerHTML = adminDisasters.map((d) => {
+    box.innerHTML = filtered.map((d) => {
       (d.evidence || []).forEach((e) => evAll.push(e));
       const cls = d.status === "Resolved" ? "done" : (d.status === "Rejected" ? "rej" : (d.is_emergency ? "crit" : ""));
       const stCls = d.status === "Resolved" ? "b-ok" : (d.status === "Rejected" ? "b-crit" : (d.status === "Pending" ? "b-warn" : "b-info"));
@@ -507,19 +622,34 @@
       </div>`;
     }).join("");
     bindThumbs(box, evAll);
-    box.querySelectorAll("[data-a-verify]").forEach((b) => b.addEventListener("click", async () => { await api("/api/verify", { method: "POST", body: JSON.stringify({ disaster_id: Number(b.getAttribute("data-a-verify")) }) }); loadAdminAll(); }));
-    box.querySelectorAll("[data-a-reject]").forEach((b) => b.addEventListener("click", async () => {
-      const reason = prompt("Reason for dismissing this report (e.g., Duplicate report / Unverifiable):", "");
-      if (!reason) return;
-      const r = await api("/api/reject", { method: "POST", body: JSON.stringify({ disaster_id: Number(b.getAttribute("data-a-reject")), reason }) });
-      if (!r.ok) alert(r.data.error || "Could not dismiss.");
+    box.querySelectorAll("[data-a-verify]").forEach((b) => b.addEventListener("click", async () => {
+      const r = await api("/api/verify", { method: "POST", body: JSON.stringify({ disaster_id: Number(b.getAttribute("data-a-verify")) }) });
+      toast(r.data.message || r.data.error, r.ok ? "ok" : "err");
       loadAdminAll();
     }));
-    box.querySelectorAll("[data-a-del]").forEach((b) => b.addEventListener("click", async () => { if (!confirm("Permanently remove this case and its photos?")) return; await api("/api/delete-disaster", { method: "POST", body: JSON.stringify({ disaster_id: Number(b.getAttribute("data-a-del")) }) }); loadAdminAll(); }));
-    box.querySelectorAll("[data-a-recall]").forEach((b) => b.addEventListener("click", async () => { const [did, vid] = b.getAttribute("data-a-recall").split("||"); await api("/api/unassign", { method: "POST", body: JSON.stringify({ disaster_id: Number(did), volunteer_id: vid }) }); loadAdminAll(); }));
+    box.querySelectorAll("[data-a-reject]").forEach((b) => b.addEventListener("click", async () => {
+      const reason = await openPrompt({ title: "Dismiss Report", message: "Provide a clear reason for dismissing this incident.", label: "Dismissal Reason", placeholder: "e.g. Duplicate report or unverifiable claim", minLen: 4, confirmLabel: "Dismiss Report" });
+      if (!reason) return;
+      const r = await api("/api/reject", { method: "POST", body: JSON.stringify({ disaster_id: Number(b.getAttribute("data-a-reject")), reason }) });
+      toast(r.data.message || r.data.error, r.ok ? "ok" : "err");
+      loadAdminAll();
+    }));
+    box.querySelectorAll("[data-a-del]").forEach((b) => b.addEventListener("click", async () => {
+      const yes = await openConfirm({ title: "Delete Case", message: "Permanently remove this case record and all attached photos?", confirmLabel: "Delete", danger: true });
+      if (!yes) return;
+      const r = await api("/api/delete-disaster", { method: "POST", body: JSON.stringify({ disaster_id: Number(b.getAttribute("data-a-del")) }) });
+      toast(r.data.message || r.data.error, r.ok ? "ok" : "err");
+      loadAdminAll();
+    }));
+    box.querySelectorAll("[data-a-recall]").forEach((b) => b.addEventListener("click", async () => {
+      const [did, vid] = b.getAttribute("data-a-recall").split("||");
+      const r = await api("/api/unassign", { method: "POST", body: JSON.stringify({ disaster_id: Number(did), volunteer_id: vid }) });
+      toast(r.data.message || r.data.error, r.ok ? "ok" : "err");
+      loadAdminAll();
+    }));
   }
 
-  // ---- Real Curved Street Maps ----
+  // ---- Real Curved Street Maps & Live Unit Tracking ----
   function makeMap(elId) {
     const center = (mapData && mapData.center) ? [mapData.center.lat, mapData.center.lon] : [30.3243, 78.0419];
     const m = L.map(elId).setView(center, (mapData && mapData.zoom) || (cfg && cfg.default_map_zoom) || 12);
@@ -528,6 +658,68 @@
   }
   function ensureMainMap() { if (!mainMap) mainMap = makeMap("main-map"); }
   function ensurePlannerMap() { if (!plannerMap) plannerMap = makeMap("planner-map"); }
+
+  function shortUnitCode(id) {
+    const parts = String(id || "").split("-");
+    return parts[0].slice(0, 6).toUpperCase();
+  }
+
+  function spreadUnitPositions(vols) {
+    // Radially offset ONLY non-live-GPS units that share the exact same hub coordinate so pills never overlap.
+    const groups = new Map();
+    const out = new Map();
+    vols.forEach((v) => {
+      if (v.is_live_gps) { out.set(v.id, [v.lat, v.lon]); return; }
+      const key = `${Number(v.lat).toFixed(4)},${Number(v.lon).toFixed(4)}`;
+      if (!groups.has(key)) groups.set(key, []);
+      groups.get(key).push(v);
+    });
+    groups.forEach((list) => {
+      if (list.length === 1) { out.set(list[0].id, [list[0].lat, list[0].lon]); return; }
+      list.forEach((v, idx) => {
+        const angle = (2 * Math.PI * idx) / list.length - Math.PI / 2;
+        const radiusLat = 0.0028, radiusLon = 0.0038;
+        out.set(v.id, [v.lat + Math.sin(angle) * radiusLat, v.lon + Math.cos(angle) * radiusLon]);
+      });
+    });
+    return out;
+  }
+
+  function renderUnitTracker(vols, posMap, markerMap) {
+    const listEl = $("map-unit-list"); if (!listEl) return;
+    $("map-unit-count").textContent = `${vols.length} unit${vols.length === 1 ? "" : "s"}`;
+    const nowTxt = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+    $("map-sync-note").textContent = `Updated ${nowTxt}. Click any unit to focus its position and route.`;
+    if (!vols.length) { listEl.innerHTML = '<p class="small muted">No response units registered.</p>'; return; }
+    const sorted = [...vols].sort((a, b) => (a.is_available === b.is_available ? a.name.localeCompare(b.name) : (a.is_available ? 1 : -1)));
+    listEl.innerHTML = sorted.map((v) => {
+      const rt = v.active_route;
+      const gpsBadge = v.is_live_gps ? '<span class="badge b-info">Live GPS</span>' : '<span class="badge" style="background:#e2e8f0;color:#475569;">Base Area</span>';
+      const stBadge = v.is_available ? '<span class="badge b-ok">Available</span>' : `<span class="badge b-warn">${esc(v.mission_stage)}</span>`;
+      const rtLine = rt ? (rt.error ? `<div class="tiny" style="color:var(--danger);margin-top:4px;">Route blocked to ${esc(rt.target_code)}</div>` : `<div class="tiny" style="color:var(--primary-dark);margin-top:4px;"><strong>→ ${esc(rt.target_code)}</strong> (${esc(rt.target_area)}) · ${rt.distance_km} km · ~${rt.eta_minutes} min</div>`) : "";
+      return `<div class="tracker-item${v.is_available ? "" : " busy"}${selectedUnitId === v.id ? " selected" : ""}" data-track-unit="${esc(v.id)}">
+        <div class="row-between"><strong>${esc(v.name)}</strong>${stBadge}</div>
+        <div class="tiny muted mt-4">${esc(v.location)} · ${esc(v.agency_type)}</div>
+        <div class="row-gap mt-4">${gpsBadge}${v.phone ? `<span class="tiny muted">Tel ${esc(v.phone)}</span>` : ""}</div>
+        ${rtLine}
+      </div>`;
+    }).join("");
+    listEl.querySelectorAll("[data-track-unit]").forEach((el) => el.addEventListener("click", () => {
+      const uid = el.getAttribute("data-track-unit");
+      selectedUnitId = selectedUnitId === uid ? null : uid;
+      renderMainMap(false);
+      if (selectedUnitId && posMap.has(uid) && mainMap) {
+        const v = vols.find((x) => x.id === uid);
+        if (v && v.active_route && v.active_route.geometry && v.active_route.geometry.length >= 2) {
+          mainMap.fitBounds(L.polyline(v.active_route.geometry).getBounds(), { padding: [48, 48] });
+        } else {
+          mainMap.setView(posMap.get(uid), Math.max(mainMap.getZoom(), 14));
+        }
+        const mk = markerMap.get(uid);
+        if (mk) setTimeout(() => mk.openPopup(), 180);
+      }
+    }));
+  }
 
   async function renderMainMap() {
     if (!mainMap || !mapData) return;
@@ -542,15 +734,18 @@
         color: e.blocked ? "#b91c1c" : (isSingle ? "#b45309" : "#64748b"),
         weight: e.blocked ? 4.5 : (isSingle ? 4.5 : 2.8),
         dashArray: e.blocked ? "7,6" : null,
-        opacity: 0.85,
+        opacity: 0.8,
       }).addTo(mainMap);
-      ln.bindTooltip(`${e.road_name || (e.from + " – " + e.to)}: ${e.weight} km (~${e.typical_min} min)${e.blocked ? " [CLOSED]" : (isSingle ? " [NO DETOUR]" : "")}`);
+      ln.bindTooltip(esc(`${e.road_name || (e.from + " – " + e.to)}: ${e.weight} km (~${e.typical_min} min)${e.blocked ? " [CLOSED]" : (isSingle ? " [NO DETOUR]" : "")}`));
       ln.on("click", async () => {
-        if (e.blocked) await api("/api/unblock-road", { method: "POST", body: JSON.stringify({ from: e.from, to: e.to }) });
-        else {
-          const reason = prompt(`Mark "${e.road_name || e.from + " – " + e.to}" closed. Enter reason:`, "Road hazard / obstruction");
+        if (e.blocked) {
+          const r = await api("/api/unblock-road", { method: "POST", body: JSON.stringify({ from: e.from, to: e.to }) });
+          toast(r.data.message || r.data.error, r.ok ? "ok" : "err");
+        } else {
+          const reason = await openPrompt({ title: "Close Road Corridor", message: `Mark "${e.road_name || e.from + " – " + e.to}" closed to emergency traffic.`, label: "Closure Reason", defaultValue: "Road hazard / obstruction", minLen: 3, confirmLabel: "Mark Closed" });
           if (!reason) return;
-          await api("/api/block-road", { method: "POST", body: JSON.stringify({ from: e.from, to: e.to, reason }) });
+          const r = await api("/api/block-road", { method: "POST", body: JSON.stringify({ from: e.from, to: e.to, reason }) });
+          toast(r.data.message || r.data.error, r.ok ? (r.data.impact_warning ? "warn" : "ok") : "err", r.data.impact_warning ? 7500 : 4200);
         }
         loadAdminAll();
       });
@@ -560,10 +755,38 @@
       const { ok, data } = await api("/api/essential-corridors");
       if (ok && data.corridors) data.corridors.forEach((c) => mainLayers.push(L.polyline(c.geometry, { color: "#047857", weight: 5, opacity: 0.9 }).addTo(mainMap)));
     }
-    if ($("chk-shelters").checked) (mapData.shelters || []).forEach((s) => mainLayers.push(L.circleMarker([s.lat, s.lon], { radius: 7, color: "#fff", fillColor: "#047857", fillOpacity: 0.95, weight: 2 }).bindPopup(`<strong>${esc(s.name)}</strong><br>${esc(s.kind)} · ${s.available_beds}/${s.capacity} open<br>${esc(s.contact_phone)}`).addTo(mainMap)));
-    mapData.graph.nodes.forEach((n) => mainLayers.push(L.circleMarker([n.lat, n.lon], { radius: 4, color: "#0f294a", fillColor: "#fff", fillOpacity: 1, weight: 2 }).bindTooltip(n.id, { permanent: true, direction: "top", offset: [0, -6], className: "node-label" }).addTo(mainMap)));
-    mapData.disasters.forEach((d) => mainLayers.push(L.circleMarker([d.lat, d.lon], { radius: 10, color: "#fff", fillColor: "#b91c1c", fillOpacity: 0.95, weight: 2 }).bindPopup(`<strong>${esc(d.tracking_code)}</strong><br>${esc(d.type)} · Priority ${d.severity}/10`).addTo(mainMap)));
-    mapData.volunteers.forEach((v, idx) => { const j = (idx % 4 - 1.5) * 0.0014; mainLayers.push(L.circleMarker([v.lat + j, v.lon - j], { radius: 6, color: "#fff", fillColor: v.is_available ? "#1a56db" : "#b45309", fillOpacity: 0.95, weight: 1.5 }).bindPopup(`<strong>${esc(v.name)}</strong> (${esc(v.group)})`).addTo(mainMap)); });
+    // Active mission route overlays for deployed units
+    mapData.volunteers.forEach((v) => {
+      if (v.active_route && v.active_route.geometry && v.active_route.geometry.length >= 2) {
+        const isSel = selectedUnitId === v.id;
+        mainLayers.push(L.polyline(v.active_route.geometry, {
+          color: "#1a56db", weight: isSel ? 6.5 : 4.5, opacity: isSel ? 0.98 : 0.78, dashArray: isSel ? null : "8,5",
+        }).bindTooltip(esc(`${v.name} → ${v.active_route.target_code} (${v.active_route.distance_km} km · ~${v.active_route.eta_minutes} min)`)).addTo(mainMap));
+      }
+    });
+    if ($("chk-shelters").checked) (mapData.shelters || []).forEach((s) => mainLayers.push(L.circleMarker([s.lat, s.lon], { radius: 6.5, color: "#fff", fillColor: "#047857", fillOpacity: 0.95, weight: 2 }).bindPopup(`<strong>${esc(s.name)}</strong><br>${esc(s.kind)} · ${s.available_beds}/${s.capacity} open<br>${esc(s.contact_phone)}`).addTo(mainMap)));
+    mapData.graph.nodes.forEach((n) => mainLayers.push(L.circleMarker([n.lat, n.lon], { radius: 3.5, color: "#0f294a", fillColor: "#fff", fillOpacity: 1, weight: 1.8 }).bindTooltip(esc(n.id), { permanent: true, direction: "top", offset: [0, -6], className: "node-label" }).addTo(mainMap)));
+    mapData.disasters.forEach((d) => mainLayers.push(L.circleMarker([d.lat, d.lon], { radius: 10, color: "#fff", fillColor: "#b91c1c", fillOpacity: 0.95, weight: 2 }).bindPopup(`<strong>${esc(d.tracking_code)}</strong><br>${esc(d.type)} · Priority ${d.severity}/10<br>${esc(d.location)}`).addTo(mainMap)));
+
+    const posMap = spreadUnitPositions(mapData.volunteers);
+    const markerMap = new Map();
+    mapData.volunteers.forEach((v) => {
+      const [lat, lon] = posMap.get(v.id);
+      const cls = selectedUnitId === v.id ? "selected" : (v.is_available ? "avail" : "busy");
+      const icon = L.divIcon({
+        className: "unit-pill-icon",
+        html: `<div class="unit-pill ${cls}">${v.is_live_gps ? '<span class="gps-dot" title="Live GPS"></span>' : ""}${esc(shortUnitCode(v.id))}</div>`,
+        iconSize: [0, 0],
+      });
+      const rtTxt = v.active_route ? (v.active_route.error ? `<br><span style="color:#b91c1c;">Route blocked</span>` : `<br>En route: <strong>${esc(v.active_route.target_code)}</strong> (${v.active_route.distance_km} km · ~${v.active_route.eta_minutes} min)`) : "";
+      const gpsTxt = v.is_live_gps ? `<br>Live GPS fix${v.gps && v.gps.timestamp ? " · " + esc(v.gps.timestamp) : ""}` : "<br>Position: Base area";
+      const mk = L.marker([lat, lon], { icon, zIndexOffset: selectedUnitId === v.id ? 900 : (v.is_available ? 400 : 600) })
+        .bindPopup(`<strong>${esc(v.name)}</strong><br>${esc(v.agency_type)} · ${esc(v.group)}<br>Status: <strong>${esc(v.is_available ? "Available" : v.mission_stage)}</strong>${rtTxt}${gpsTxt}${v.phone ? `<br>Tel: ${esc(v.phone)}` : ""}`)
+        .addTo(mainMap);
+      mainLayers.push(mk);
+      markerMap.set(v.id, mk);
+    });
+    renderUnitTracker(mapData.volunteers, posMap, markerMap);
   }
 
   function drawPlannerGeoms(list, color, dash) {
@@ -571,7 +794,7 @@
     if (mapData) mapData.graph.edges.forEach((e) => { if (e.geometry && e.geometry.length >= 2) plannerLayers.push(L.polyline(e.geometry, { color: e.blocked ? "#b91c1c" : "#cbd5e1", weight: 2.2, dashArray: e.blocked ? "5,5" : null }).addTo(plannerMap)); });
     const bounds = [];
     list.forEach((geom) => { if (geom && geom.length >= 2) { const ln = L.polyline(geom, { color, weight: 5, dashArray: dash || null, opacity: 0.92 }).addTo(plannerMap); plannerLayers.push(ln); bounds.push(ln.getBounds()); } });
-    if (mapData) mapData.graph.nodes.forEach((n) => plannerLayers.push(L.circleMarker([n.lat, n.lon], { radius: 3.5, color: "#334155", fillColor: "#fff", fillOpacity: 1, weight: 1.5 }).bindTooltip(n.id, { direction: "top" }).addTo(plannerMap)));
+    if (mapData) mapData.graph.nodes.forEach((n) => plannerLayers.push(L.circleMarker([n.lat, n.lon], { radius: 3.5, color: "#334155", fillColor: "#fff", fillOpacity: 1, weight: 1.5 }).bindTooltip(esc(n.id), { direction: "top" }).addTo(plannerMap)));
     if (bounds.length) { const b = bounds.reduce((acc, cur) => acc.extend(cur), bounds[0]); plannerMap.fitBounds(b, { padding: [30, 30] }); }
   }
 
@@ -579,15 +802,20 @@
   $("a-refresh-all").addEventListener("click", loadAdminAll);
   $("a-refresh-map").addEventListener("click", loadAdminAll);
   $("a-dis").addEventListener("change", loadDispatchSupport);
+  $("a-q-search").addEventListener("input", renderIncidentQueue);
+  $("a-q-status").addEventListener("change", renderIncidentQueue);
   $("btn-refresh-ds").addEventListener("click", loadDispatchSupport);
-  $("chk-essential").addEventListener("change", renderMainMap);
-  $("chk-single").addEventListener("change", renderMainMap);
-  $("chk-shelters").addEventListener("change", renderMainMap);
+  $("chk-essential").addEventListener("change", () => renderMainMap(false));
+  $("chk-single").addEventListener("change", () => renderMainMap(false));
+  $("chk-shelters").addEventListener("change", () => renderMainMap(false));
+  $("chk-autorefresh").addEventListener("change", syncAutoRefresh);
   $("a-refresh-audit").addEventListener("click", loadActivityLog);
+  $("a-audit-search").addEventListener("input", loadActivityLog);
+  $("a-audit-limit").addEventListener("change", loadActivityLog);
 
-  $("btn-smart-assign").addEventListener("click", async () => { const did = Number($("a-dis").value); if (!did) return; const r = await api("/api/auto-assign", { method: "POST", body: JSON.stringify({ disaster_id: did, deployment_message: $("a-msg").value }) }); msg("a-assign-msg", r.data.message || r.data.error, r.ok); loadAdminAll(); });
-  $("btn-manual-assign").addEventListener("click", async () => { const did = Number($("a-dis").value), vid = $("a-vol").value; if (!did || !vid) return; const r = await api("/api/assign", { method: "POST", body: JSON.stringify({ disaster_id: did, volunteer_id: vid, deployment_message: $("a-msg").value }) }); msg("a-assign-msg", r.data.message || r.data.error, r.ok); loadAdminAll(); });
-  $("btn-resolve").addEventListener("click", async () => { const did = Number($("a-res-dis").value); if (!did) return; const r = await api("/api/resolve", { method: "POST", body: JSON.stringify({ disaster_id: did, closure_notes: $("a-closure-notes").value }) }); msg("a-res-msg", r.data.message || r.data.error, r.ok); $("a-closure-notes").value = ""; loadAdminAll(); });
+  $("btn-smart-assign").addEventListener("click", async () => { const did = Number($("a-dis").value); if (!did) return; const r = await api("/api/auto-assign", { method: "POST", body: JSON.stringify({ disaster_id: did, deployment_message: $("a-msg").value }) }); msg("a-assign-msg", r.data.message || r.data.error, r.ok); toast(r.data.message || r.data.error, r.ok ? "ok" : "err"); loadAdminAll(); });
+  $("btn-manual-assign").addEventListener("click", async () => { const did = Number($("a-dis").value), vid = $("a-vol").value; if (!did || !vid) return; const r = await api("/api/assign", { method: "POST", body: JSON.stringify({ disaster_id: did, volunteer_id: vid, deployment_message: $("a-msg").value }) }); msg("a-assign-msg", r.data.message || r.data.error, r.ok); toast(r.data.message || r.data.error, r.ok ? "ok" : "err"); loadAdminAll(); });
+  $("btn-resolve").addEventListener("click", async () => { const did = Number($("a-res-dis").value); if (!did) return; const r = await api("/api/resolve", { method: "POST", body: JSON.stringify({ disaster_id: did, closure_notes: $("a-closure-notes").value }) }); msg("a-res-msg", r.data.message || r.data.error, r.ok); toast(r.data.message || r.data.error, r.ok ? "ok" : "err"); $("a-closure-notes").value = ""; loadAdminAll(); });
 
   $("btn-plan-route").addEventListener("click", async () => {
     const { ok, data } = await api("/api/plan-route", { method: "POST", body: JSON.stringify({ from: $("rt-from").value, to: $("rt-to").value }) });
@@ -640,9 +868,21 @@
     drawPlannerGeoms((data.corridors || []).map((c) => c.geometry), "#047857");
   });
 
-  $("a-alert-form").addEventListener("submit", async (e) => { e.preventDefault(); const r = await api("/api/alerts", { method: "POST", body: JSON.stringify({ title: $("al-title").value, severity: $("al-sev").value, target_location: $("al-target").value, message: $("al-msg").value }) }); msg("al-out-msg", r.data.message || r.data.error, r.ok); if (r.ok) { $("a-alert-form").reset(); loadAdminAll(); } });
-  $("btn-block-road").addEventListener("click", async () => { const [a, b] = $("a-road").value.split("||"); const r = await api("/api/block-road", { method: "POST", body: JSON.stringify({ from: a, to: b, reason: $("a-road-reason").value || "Road closed" }) }); msg("a-road-msg", r.data.message || r.data.error, r.ok); loadAdminAll(); });
-  $("btn-unblock-road").addEventListener("click", async () => { const [a, b] = $("a-road").value.split("||"); const r = await api("/api/unblock-road", { method: "POST", body: JSON.stringify({ from: a, to: b }) }); msg("a-road-msg", r.data.message || r.data.error, r.ok); loadAdminAll(); });
+  $("a-alert-form").addEventListener("submit", async (e) => { e.preventDefault(); const r = await api("/api/alerts", { method: "POST", body: JSON.stringify({ title: $("al-title").value, severity: $("al-sev").value, target_location: $("al-target").value, message: $("al-msg").value }) }); msg("al-out-msg", r.data.message || r.data.error, r.ok); toast(r.data.message || r.data.error, r.ok ? "ok" : "err"); if (r.ok) { $("a-alert-form").reset(); loadAdminAll(); } });
+  $("btn-block-road").addEventListener("click", async () => {
+    const [a, b] = $("a-road").value.split("||");
+    const r = await api("/api/block-road", { method: "POST", body: JSON.stringify({ from: a, to: b, reason: $("a-road-reason").value || "Road closed" }) });
+    msg("a-road-msg", r.data.message || r.data.error, r.ok && !r.data.impact_warning);
+    toast(r.data.message || r.data.error, r.ok ? (r.data.impact_warning ? "warn" : "ok") : "err", r.data.impact_warning ? 7500 : 4200);
+    loadAdminAll();
+  });
+  $("btn-unblock-road").addEventListener("click", async () => {
+    const [a, b] = $("a-road").value.split("||");
+    const r = await api("/api/unblock-road", { method: "POST", body: JSON.stringify({ from: a, to: b }) });
+    msg("a-road-msg", r.data.message || r.data.error, r.ok);
+    toast(r.data.message || r.data.error, r.ok ? "ok" : "err");
+    loadAdminAll();
+  });
 
   function renderAdminAlerts(alerts) {
     $("a-alert-list").innerHTML = alerts.length
@@ -655,7 +895,8 @@
     $("a-shelter-mgr").innerHTML = list.map((s) => `<div class="case-card" style="padding:10px;"><div class="row-between"><strong>${esc(s.name)}</strong><span class="tiny muted">Cap ${s.capacity}</span></div><div class="row-gap mt-8"><input type="number" min="0" max="${s.capacity}" value="${s.occupied}" data-sh-occ="${s.id}" style="width:90px;"><select data-sh-st="${s.id}" style="width:105px;"><option${s.status === "Open" ? " selected" : ""}>Open</option><option${s.status === "Full" ? " selected" : ""}>Full</option><option${s.status === "Closed" ? " selected" : ""}>Closed</option></select><button type="button" class="btn btn-secondary btn-xs" data-sh-save="${s.id}">Save</button></div></div>`).join("");
     $("a-shelter-mgr").querySelectorAll("[data-sh-save]").forEach((b) => b.addEventListener("click", async () => {
       const id = b.getAttribute("data-sh-save");
-      await api(`/api/shelters/${id}/update`, { method: "POST", body: JSON.stringify({ occupied: Number(document.querySelector(`[data-sh-occ="${id}"]`).value), status: document.querySelector(`[data-sh-st="${id}"]`).value }) });
+      const r = await api(`/api/shelters/${id}/update`, { method: "POST", body: JSON.stringify({ occupied: Number(document.querySelector(`[data-sh-occ="${id}"]`).value), status: document.querySelector(`[data-sh-st="${id}"]`).value }) });
+      toast(r.data.message || r.data.error, r.ok ? "ok" : "err");
       loadAdminAll();
     }));
   }
@@ -664,38 +905,88 @@
   async function loadDirectory() {
     const { ok, data } = await api("/api/admin/directory"); if (!ok) return;
     const locOpts = data.locations.map((l) => `<option value="${esc(l.name)}">${esc(l.name)}</option>`).join("");
-    $("mv-loc").innerHTML = locOpts; $("ms-loc").innerHTML = locOpts;
+    ["mv-loc", "ms-loc", "mr-a", "mr-b"].forEach((id) => { if ($(id)) $(id).innerHTML = locOpts; });
+    if ($("mr-b") && $("mr-b").options.length > 1) $("mr-b").selectedIndex = 1;
     $("mv-grp").innerHTML = data.skill_groups.map((g) => `<option value="${esc(g.name)}">${esc(g.name)}</option>`).join("");
     $("a-roster-heading").textContent = `Official Rescue Agencies & Units (${data.volunteers.length})`;
+    $("a-roads-heading").textContent = `Add or Update Road Corridor (${(data.roads || []).length} active)`;
     $("a-vol-roster").innerHTML = data.volunteers.length
       ? data.volunteers.map((v) => `<div class="unit-card ${v.is_available ? "" : "busy"}">
           <strong>${esc(v.name)}</strong>
           <div class="tiny muted">${esc(v.agency_type)} · ${esc(v.location)}</div>
           ${v.phone ? `<div class="tiny mt-4">Tel: <strong>${esc(v.phone)}</strong></div>` : ""}
-          <div class="row-between mt-8">
+          <div class="row-gap mt-4">
             ${v.is_available ? '<span class="badge b-ok">Available</span>' : `<span class="badge b-warn">${esc(v.mission_stage)}</span>`}
-            <button type="button" class="btn btn-secondary btn-xs" data-set-pw="${esc(v.id)}">Set Login</button>
+            ${v.has_login ? '<span class="badge b-info">Login Active</span>' : '<span class="badge" style="background:#e2e8f0;color:#475569;">No Login</span>'}
+          </div>
+          <div class="row-gap mt-8">
+            <button type="button" class="btn btn-secondary btn-xs" data-set-pw="${esc(v.id)}">${v.has_login ? "Reset Login" : "Set Login"}</button>
+            ${v.is_available ? `<button type="button" class="btn btn-danger btn-xs" data-del-unit="${esc(v.id)}" data-del-name="${esc(v.name)}">Delete</button>` : ""}
           </div>
         </div>`).join("")
       : '<p class="small muted">No field response units registered yet.</p>';
     $("a-vol-roster").querySelectorAll("[data-set-pw]").forEach((btn) => btn.addEventListener("click", async () => {
       const vid = btn.getAttribute("data-set-pw");
-      const pw = prompt(`Set field-unit login password for "${vid}" (min ${cfg ? cfg.min_password_len : 8} characters):`, "");
+      const minL = cfg ? cfg.min_password_len : 8;
+      const pw = await openPrompt({ title: `Set Login — ${vid}`, message: `Create or reset field-unit portal credentials for ${vid}.`, label: `Password (minimum ${minL} characters)`, type: "password", minLen: minL, confirmLabel: "Save Password" });
       if (!pw) return;
       const r = await api(`/api/admin/responders/${encodeURIComponent(vid)}/password`, { method: "POST", body: JSON.stringify({ password: pw }) });
-      alert(r.data.message || r.data.error);
+      toast(r.data.message || r.data.error, r.ok ? "ok" : "err");
+      if (r.ok) loadDirectory();
     }));
+    $("a-vol-roster").querySelectorAll("[data-del-unit]").forEach((btn) => btn.addEventListener("click", async () => {
+      const vid = btn.getAttribute("data-del-unit"), vname = btn.getAttribute("data-del-name");
+      const yes = await openConfirm({ title: "Delete Response Unit", message: `Remove "${vname}" (${vid}) and its field login account?`, confirmLabel: "Delete Unit", danger: true });
+      if (!yes) return;
+      const r = await api(`/api/admin/responders/${encodeURIComponent(vid)}`, { method: "DELETE" });
+      toast(r.data.message || r.data.error, r.ok ? "ok" : "err");
+      if (r.ok) { loadDirectory(); loadAdminAll(); }
+    }));
+
+    $("a-facility-heading").textContent = `Registered Facilities (${data.shelters.length})`;
+    $("a-facility-list").innerHTML = data.shelters.length
+      ? data.shelters.map((s) => `<div class="fac-row"><div><strong>${esc(s.name)}</strong><div class="tiny muted">${esc(s.kind)} · ${esc(s.location)} · Cap ${s.capacity}</div></div><button type="button" class="btn btn-danger btn-xs" data-del-sh="${s.id}" data-del-sh-name="${esc(s.name)}">Delete</button></div>`).join("")
+      : '<p class="small muted">No facilities added yet.</p>';
+    $("a-facility-list").querySelectorAll("[data-del-sh]").forEach((btn) => btn.addEventListener("click", async () => {
+      const sid = btn.getAttribute("data-del-sh"), sname = btn.getAttribute("data-del-sh-name");
+      const yes = await openConfirm({ title: "Remove Facility", message: `Delete "${sname}" from the hospital & shelter directory?`, confirmLabel: "Delete", danger: true });
+      if (!yes) return;
+      const r = await api(`/api/admin/shelters/${sid}`, { method: "DELETE" });
+      toast(r.data.message || r.data.error, r.ok ? "ok" : "err");
+      if (r.ok) { loadDirectory(); loadAdminAll(); }
+    }));
+
     $("m-settings-table").innerHTML = `<table><thead><tr><th>Setting</th><th>Value</th><th>Description</th></tr></thead><tbody>${data.settings.map((s) => `<tr><td><strong>${esc(s.key.replace(/_/g, " "))}</strong></td><td><input data-setting-key="${esc(s.key)}" value="${esc(s.value)}" style="min-width:190px;"></td><td class="small muted">${esc(s.description)}</td></tr>`).join("")}</tbody></table>`;
   }
-  $("m-vol-form").addEventListener("submit", async (e) => { e.preventDefault(); const r = await api("/api/admin/responders", { method: "POST", body: JSON.stringify({ id: $("mv-id").value, name: $("mv-name").value, skill_group: $("mv-grp").value, location: $("mv-loc").value, phone: $("mv-phone").value, password: $("mv-pw").value }) }); msg("mv-msg", r.data.message || r.data.error, r.ok); if (r.ok) { $("m-vol-form").reset(); loadDirectory(); loadAdminAll(); } });
-  $("m-sh-form").addEventListener("submit", async (e) => { e.preventDefault(); const r = await api("/api/admin/shelters", { method: "POST", body: JSON.stringify({ name: $("ms-name").value, kind: $("ms-kind").value, location: $("ms-loc").value, capacity: Number($("ms-cap").value), address: $("ms-addr").value, contact_phone: $("ms-phone").value }) }); msg("ms-msg", r.data.message || r.data.error, r.ok); if (r.ok) { $("m-sh-form").reset(); loadDirectory(); loadAdminAll(); } });
-  $("btn-save-settings").addEventListener("click", async () => { const payload = {}; document.querySelectorAll("[data-setting-key]").forEach((inp) => { payload[inp.getAttribute("data-setting-key")] = inp.value; }); const r = await api("/api/admin/settings", { method: "POST", body: JSON.stringify({ settings: payload }) }); msg("m-set-msg", r.data.message || r.data.error, r.ok); if (r.ok) { const c = await api("/api/config"); if (c.ok) applyConfig(c.data); } });
+  $("m-vol-form").addEventListener("submit", async (e) => { e.preventDefault(); const r = await api("/api/admin/responders", { method: "POST", body: JSON.stringify({ id: $("mv-id").value, name: $("mv-name").value, skill_group: $("mv-grp").value, location: $("mv-loc").value, phone: $("mv-phone").value, password: $("mv-pw").value }) }); msg("mv-msg", r.data.message || r.data.error, r.ok); toast(r.data.message || r.data.error, r.ok ? "ok" : "err"); if (r.ok) { $("m-vol-form").reset(); loadDirectory(); loadAdminAll(); } });
+  $("m-sh-form").addEventListener("submit", async (e) => { e.preventDefault(); const r = await api("/api/admin/shelters", { method: "POST", body: JSON.stringify({ name: $("ms-name").value, kind: $("ms-kind").value, location: $("ms-loc").value, capacity: Number($("ms-cap").value), address: $("ms-addr").value, contact_phone: $("ms-phone").value }) }); msg("ms-msg", r.data.message || r.data.error, r.ok); toast(r.data.message || r.data.error, r.ok ? "ok" : "err"); if (r.ok) { $("m-sh-form").reset(); loadDirectory(); loadAdminAll(); } });
+  $("m-loc-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const r = await api("/api/admin/locations", { method: "POST", body: JSON.stringify({ name: $("ml-name").value, zone_code: $("ml-zone").value, lat: Number($("ml-lat").value), lon: Number($("ml-lon").value), landmark: $("ml-landmark").value }) });
+    msg("ml-msg", r.data.message || r.data.error, r.ok);
+    toast(r.data.message || r.data.error, r.ok ? "ok" : "err");
+    if (r.ok) { $("m-loc-form").reset(); loadDirectory(); loadAdminAll(); }
+  });
+  $("m-road-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const body = { loc_a: $("mr-a").value, loc_b: $("mr-b").value, road_name: $("mr-name").value, distance_km: Number($("mr-dist").value) };
+    if ($("mr-min").value) body.typical_min = Number($("mr-min").value);
+    const r = await api("/api/admin/roads", { method: "POST", body: JSON.stringify(body) });
+    msg("mr-msg", r.data.message || r.data.error, r.ok);
+    toast(r.data.message || r.data.error, r.ok ? "ok" : "err");
+    if (r.ok) { $("m-road-form").reset(); loadDirectory(); loadAdminAll(); }
+  });
+  $("btn-save-settings").addEventListener("click", async () => { const payload = {}; document.querySelectorAll("[data-setting-key]").forEach((inp) => { payload[inp.getAttribute("data-setting-key")] = inp.value; }); const r = await api("/api/admin/settings", { method: "POST", body: JSON.stringify({ settings: payload }) }); msg("m-set-msg", r.data.message || r.data.error, r.ok); toast(r.data.message || r.data.error, r.ok ? "ok" : "err"); if (r.ok) { const c = await api("/api/config"); if (c.ok) applyConfig(c.data); } });
 
   async function loadActivityLog() {
-    const { ok, data } = await api("/api/admin/audit-logs"); if (!ok) return;
+    const q = ($("a-audit-search") ? $("a-audit-search").value : "").trim();
+    const limit = $("a-audit-limit") ? $("a-audit-limit").value : "100";
+    const qs = new URLSearchParams({ limit });
+    if (q) qs.set("q", q);
+    const { ok, data } = await api(`/api/admin/audit-logs?${qs.toString()}`); if (!ok) return;
     $("a-audit-table").innerHTML = data.length
       ? `<table><thead><tr><th>Time</th><th>Officer / User</th><th>Role</th><th>Action</th><th>Reference</th><th>Details</th><th>IP</th></tr></thead><tbody>${data.map((a) => `<tr><td>${esc(a.created_at)}</td><td><strong>${esc(a.actor)}</strong></td><td>${esc(a.actor_role)}</td><td>${esc(a.action)}</td><td>${esc(a.target)}</td><td>${esc(a.details)}</td><td>${esc(a.ip_address)}</td></tr>`).join("")}</tbody></table>`
-      : '<p class="small muted">No activity recorded yet.</p>';
+      : `<p class="small muted">${q ? "No activity entries match that search." : "No activity recorded yet."}</p>`;
   }
 
   // ---- Boot ----

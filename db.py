@@ -216,8 +216,11 @@ def serialize_disaster(row: sqlite3.Row, conn: sqlite3.Connection, *, include_in
     return data
 
 
-def serialize_volunteer(row: sqlite3.Row) -> dict[str, Any]:
+def serialize_volunteer(row: sqlite3.Row, conn: sqlite3.Connection | None = None) -> dict[str, Any]:
     keys = set(row.keys())
+    has_login = None
+    if conn is not None:
+        has_login = conn.execute("SELECT 1 FROM users WHERE username = ?", (row["id"],)).fetchone() is not None
     return {
         "id": row["id"],
         "name": row["name"],
@@ -230,6 +233,7 @@ def serialize_volunteer(row: sqlite3.Row) -> dict[str, Any]:
         "assigned_to": row["assigned_to"],
         "mission_stage": row["mission_stage"] or ("Standby" if row["is_available"] else "EnRoute"),
         "admin_message": row["admin_message"],
+        "has_login": has_login,
         "gps": {"lat": row["gps_lat"], "lon": row["gps_lon"], "timestamp": row["gps_updated_at"]} if row["gps_lat"] is not None else None,
     }
 
