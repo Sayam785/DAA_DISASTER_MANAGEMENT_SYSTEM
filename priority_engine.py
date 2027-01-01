@@ -1,102 +1,72 @@
+"""Max-heap Priority Queue (via tuple negation over heapq) with lazy deletion."""
 
+from __future__ import annotations
 
 import heapq
+from datetime import datetime
+from typing import Any
 
 
 class DisasterPriorityQueue:
-    """
-    Priority queue for ordering disasters by urgency.
+    """Orders active disasters by: Emergency flag > Severity (1-10) > Older report timestamp > ID."""
 
-    Priority is determined by:
-      1. Emergency flag (critical emergencies go first)
-      2. Severity score (1–10, higher is more urgent)
-      3. Timestamp (older reports get slight priority if tied)
-
-    Uses min-heap with tuple negation to simulate max-heap behavior.
-    Internal tuple format: (-emergency_flag, -severity, timestamp, disaster_id, disaster_obj)
-    """
-
-    def __init__(self):
-        self._heap = []
-        self._entry_finder = {}   
+    def __init__(self) -> None:
+        self._heap: list[list[Any]] = []
+        self._entry_finder: dict[int, list[Any]] = {}
         self._REMOVED = "<REMOVED>"
 
-    def push(self, disaster):
-        """
-        Add a disaster to the priority queue.
-        If disaster with same ID exists, it is marked removed and re-added.
-        """
-        if disaster.id in self._entry_finder:
-            self._mark_removed(disaster.id)
+    @staticmethod
+    def _sort_key(disaster: dict[str, Any]) -> tuple[int, int, float, int]:
+        ts = disaster.get("timestamp_epoch")
+        if ts is None:
+            raw = disaster.get("timestamp")
+            if isinstance(raw, datetime):
+                ts = raw.timestamp()
+            elif isinstance(raw, str):
+                try:
+                    ts = datetime.strptime(raw, "%Y-%m-%d %H:%M:%S").timestamp()
+                except ValueError:
+                    ts = 0.0
+            else:
+                ts = 0.0
+        emg = 1 if disaster.get("is_emergency") else 0
+        return (-emg, -int(disaster.get("severity", 1)), float(ts), int(disaster["id"]))
 
-        priority_tuple = self._build_priority(disaster)
-        entry = [*priority_tuple, disaster]
-        self._entry_finder[disaster.id] = entry
+    def push(self, disaster: dict[str, Any]) -> None:
+        did = int(disaster["id"])
+        if did in self._entry_finder:
+            self.remove(did)
+        entry = [*self._sort_key(disaster), disaster]
+        self._entry_finder[did] = entry
         heapq.heappush(self._heap, entry)
 
-    def pop(self):
-        """Remove and return the highest priority disaster."""
+    def remove(self, disaster_id: int) -> None:
+        entry = self._entry_finder.pop(int(disaster_id), None)
+        if entry is not None:
+            entry[-1] = self._REMOVED
+
+    def pop(self) -> dict[str, Any]:
         while self._heap:
-            *_, disaster = heapq.heappop(self._heap)
-            if disaster != self._REMOVED:
-                del self._entry_finder[disaster.id]
-                return disaster
+            *_, item = heapq.heappop(self._heap)
+            if item != self._REMOVED:
+                self._entry_finder.pop(int(item["id"]), None)
+                return item
         raise IndexError("Priority queue is empty.")
 
-    def peek(self):
-        """Return the highest priority disaster without removing it."""
+    def peek(self) -> dict[str, Any] | None:
         for entry in self._heap:
-            *_, disaster = entry
-            if disaster != self._REMOVED:
-                return disaster
+            if entry[-1] != self._REMOVED:
+                return entry[-1]
         return None
 
-    def remove(self, disaster_id):
-        """Lazy deletion — mark an entry as removed."""
-        if disaster_id in self._entry_finder:
-            self._mark_removed(disaster_id)
+    def get_ordered_list(self) -> list[dict[str, Any]]:
+        """Return active disasters ordered by heap extraction without mutating internal heap."""
+        active = [entry for entry in self._heap if entry[-1] != self._REMOVED]
+        active.sort(key=lambda e: tuple(e[:4]))
+        return [entry[-1] for entry in active]
 
-    def _mark_removed(self, disaster_id):
-        entry = self._entry_finder.pop(disaster_id)
-        entry[-1] = self._REMOVED
-
-    def _build_priority(self, disaster):
-        """
-        Build sortable priority tuple.
-        Negation converts min-heap to max-heap behavior.
-        """
-        emergency_flag = 1 if disaster.is_emergency else 0
-        return (
-            -emergency_flag,
-            -disaster.severity,
-            disaster.timestamp.timestamp(),
-            disaster.id
-        )
-
-    def get_ordered_list(self):
-        """
-        Return all active disasters sorted by priority (highest first).
-        Does NOT mutate the heap.
-        """
-        active = []
-        for entry in self._heap:
-            *_, disaster = entry
-            if disaster != self._REMOVED:
-                active.append(disaster)
-
-        active.sort(key=lambda d: (
-            0 if d.is_emergency else 1,
-            -d.severity,
-            d.timestamp.timestamp()
-        ))
-
-        return active
-
-    def size(self):
+    def size(self) -> int:
         return len(self._entry_finder)
 
-    def __len__(self):
+    def __len__(self) -> int:
         return self.size()
-
-    def is_empty(self):
-        return self.size() == 0

@@ -1,5 +1,10 @@
+"""0/1 Knapsack Dynamic Programming vs Greedy ratio comparison for optimal personnel & supplies."""
 
-VOLUNTEER_SKILL_COSTS = {
+from __future__ import annotations
+
+from typing import Any
+
+VOLUNTEER_SKILL_COSTS: dict[str, dict[str, int]] = {
     "Medical":      {"value": 9, "cost": 4},
     "NDRF":         {"value": 10, "cost": 5},
     "Rescue":       {"value": 8, "cost": 3},
@@ -10,155 +15,123 @@ VOLUNTEER_SKILL_COSTS = {
     "Comms":        {"value": 6, "cost": 3},
 }
 
-DISASTER_RESOURCE_BUDGETS = {
-    "Fire":         12,
-    "Flood":        15,
-    "Earthquake":   18,
-    "Medical":      10,
-    "Landslide":    14,
-    "Accident":     8,
-    "Default":      10,
+DISASTER_SKILL_AFFINITY: dict[str, set[str]] = {
+    "Fire":       {"Firefighting", "Medical", "Rescue"},
+    "Flood":      {"NDRF", "Rescue", "Logistics", "Medical"},
+    "Earthquake": {"NDRF", "Rescue", "Search", "Medical"},
+    "Medical":    {"Medical", "Transport", "Comms"},
+    "Landslide":  {"Search", "Rescue", "NDRF", "Transport"},
+    "Accident":   {"Medical", "Rescue", "Transport"},
+}
+
+DISASTER_RESOURCE_BUDGETS: dict[str, int] = {
+    "Fire": 12, "Flood": 15, "Earthquake": 18, "Medical": 10, "Landslide": 14, "Accident": 8, "Default": 10,
+}
+
+SUPPLY_PROFILES: dict[str, dict[str, int]] = {
+    "Water": {"value": 9, "weight": 5}, "Blankets": {"value": 6, "weight": 3},
+    "First Aid": {"value": 8, "weight": 2}, "Food": {"value": 7, "weight": 4},
+    "Ropes": {"value": 5, "weight": 2}, "Flashlights": {"value": 6, "weight": 1},
+    "Stretchers": {"value": 8, "weight": 4}, "Fire Gear": {"value": 9, "weight": 5},
+    "Oxygen": {"value": 10, "weight": 6}, "Sandbags": {"value": 7, "weight": 5},
 }
 
 
-def knapsack_optimize(volunteers, disaster_type, max_budget=None):
-    """
-    Solves the 0/1 Knapsack problem to select the optimal set of volunteers
-    for a given disaster within a resource budget constraint.
-
-    Args:
-        volunteers: list of volunteer dicts (must have 'id', 'group' keys)
-        disaster_type: string to determine budget
-        max_budget: override budget (optional)
-
-    Returns:
-        dict with selected volunteers, total_value, total_cost, dp_table_summary
-    """
-    if not volunteers:
-        return {
-            "selected": [],
-            "total_value": 0,
-            "total_cost": 0,
-            "budget": max_budget or 0,
-            "dp_steps": 0
-        }
-
-    W = max_budget or DISASTER_RESOURCE_BUDGETS.get(disaster_type, DISASTER_RESOURCE_BUDGETS["Default"])
-
-    # Assign value and cost to each volunteer based on their skill group
+def _score_items(volunteers: list[dict[str, Any]], disaster_type: str) -> list[dict[str, Any]]:
+    preferred = DISASTER_SKILL_AFFINITY.get(disaster_type, set())
     items = []
     for v in volunteers:
-        profile = VOLUNTEER_SKILL_COSTS.get(v["group"], {"value": 5, "cost": 2})
+        prof = VOLUNTEER_SKILL_COSTS.get(v["group"], {"value": 5, "cost": 2})
+        bonus = 3 if v["group"] in preferred else 0
         items.append({
             "id": v["id"],
             "name": v["name"],
             "group": v["group"],
-            "value": profile["value"],
-            "cost": profile["cost"]
+            "location": v.get("location", ""),
+            "value": prof["value"] + bonus,
+            "skill_match": v["group"] in preferred,
+            "cost": prof["cost"],
+            "ratio": round((prof["value"] + bonus) / prof["cost"], 2),
         })
+    return items
 
+
+def greedy_knapsack(items: list[dict[str, Any]], budget: int) -> dict[str, Any]:
+    """Greedy heuristic sorted by value/cost ratio — O(n log n), NOT guaranteed optimal for 0/1."""
+    ordered = sorted(items, key=lambda x: (-x["ratio"], -x["value"], x["cost"], x["id"]))
+    selected, used, val = [], 0, 0
+    for it in ordered:
+        if used + it["cost"] <= budget:
+            selected.append(it)
+            used += it["cost"]
+            val += it["value"]
+    return {"selected": selected, "total_value": val, "total_cost": used, "budget": budget}
+
+
+def knapsack_optimize(volunteers: list[dict[str, Any]], disaster_type: str, max_budget: int | None = None) -> dict[str, Any]:
+    """0/1 Knapsack DP (O(n * W)) with side-by-side Greedy heuristic comparison."""
+    budget = int(max_budget) if max_budget and max_budget > 0 else DISASTER_RESOURCE_BUDGETS.get(disaster_type, DISASTER_RESOURCE_BUDGETS["Default"])
+    if not volunteers:
+        return {"selected": [], "total_value": 0, "total_cost": 0, "budget": budget, "dp_cells": 0, "greedy": {"selected": [], "total_value": 0, "total_cost": 0}, "dp_advantage": 0}
+
+    items = _score_items(volunteers, disaster_type)
     n = len(items)
-
-    # Build DP table: dp[i][w] = max value using first i items with budget w
-    dp = [[0] * (W + 1) for _ in range(n + 1)]
-
+    dp = [[0] * (budget + 1) for _ in range(n + 1)]
     for i in range(1, n + 1):
-        item = items[i - 1]
-        item_cost = item["cost"]
-        item_value = item["value"]
+        cost, val = items[i - 1]["cost"], items[i - 1]["value"]
+        for w in range(budget + 1):
+            skip = dp[i - 1][w]
+            take = (dp[i - 1][w - cost] + val) if cost <= w else -1
+            dp[i][w] = take if take > skip else skip
 
-        for w in range(W + 1):
-            # Option 1: skip this volunteer
-            dp[i][w] = dp[i - 1][w]
-
-            # Option 2: include this volunteer (only if budget allows)
-            if item_cost <= w:
-                include_value = dp[i - 1][w - item_cost] + item_value
-                if include_value > dp[i][w]:
-                    dp[i][w] = include_value
-
-    # Backtrack to find which volunteers were selected
-    selected = []
-    w = W
+    selected: list[dict[str, Any]] = []
+    w = budget
     for i in range(n, 0, -1):
         if dp[i][w] != dp[i - 1][w]:
             selected.append(items[i - 1])
             w -= items[i - 1]["cost"]
-
     selected.reverse()
 
-    total_value = dp[n][W]
-    total_cost = sum(s["cost"] for s in selected)
-
+    dp_val = dp[n][budget]
+    dp_cost = sum(x["cost"] for x in selected)
+    gr = greedy_knapsack(items, budget)
     return {
         "selected": selected,
-        "total_value": total_value,
-        "total_cost": total_cost,
-        "budget": W,
-        "dp_steps": n * (W + 1),
-        "all_considered": items
+        "total_value": dp_val,
+        "total_cost": dp_cost,
+        "budget": budget,
+        "dp_cells": n * (budget + 1),
+        "considered_count": n,
+        "greedy": gr,
+        "dp_advantage": dp_val - gr["total_value"],
     }
 
 
-def get_supplies_allocation(supplies_list, capacity=20):
-    """
-    Secondary knapsack: optimally allocate supply items within weight/volume capacity.
-
-    Args:
-        supplies_list: list of supply strings (e.g. ["Water", "Blankets"])
-        capacity: total carrying capacity units
-
-    Returns:
-        dict with selected supplies and utilization
-    """
-    SUPPLY_PROFILES = {
-        "Water":         {"value": 9, "weight": 5},
-        "Blankets":      {"value": 6, "weight": 3},
-        "First Aid":     {"value": 8, "weight": 2},
-        "Food":          {"value": 7, "weight": 4},
-        "Ropes":         {"value": 5, "weight": 2},
-        "Flashlights":   {"value": 6, "weight": 1},
-        "Stretchers":    {"value": 8, "weight": 4},
-        "Fire Gear":     {"value": 9, "weight": 5},
-        "Oxygen":        {"value": 10, "weight": 6},
-        "Sandbags":      {"value": 7, "weight": 5},
-    }
-
+def get_supplies_allocation(supplies_list: list[str], capacity: int = 20) -> dict[str, Any]:
     items = []
-    for supply in supplies_list:
-        supply = supply.strip()
-        if supply in SUPPLY_PROFILES:
-            profile = SUPPLY_PROFILES[supply]
-            items.append({"name": supply, **profile})
-        else:
-            items.append({"name": supply, "value": 5, "weight": 2})
-
-    n = len(items)
-    W = capacity
-
+    for raw in supplies_list:
+        s = raw.strip()
+        if not s:
+            continue
+        prof = SUPPLY_PROFILES.get(s, {"value": 5, "weight": 2})
+        items.append({"name": s, **prof})
+    n, cap = len(items), max(1, int(capacity))
     if n == 0:
-        return {"selected_supplies": [], "total_weight": 0, "capacity": W}
-
-    dp = [[0] * (W + 1) for _ in range(n + 1)]
-
+        return {"selected_supplies": [], "total_weight": 0, "total_value": 0, "capacity": cap}
+    dp = [[0] * (cap + 1) for _ in range(n + 1)]
     for i in range(1, n + 1):
-        for w in range(W + 1):
-            dp[i][w] = dp[i - 1][w]
-            if items[i - 1]["weight"] <= w:
-                include = dp[i - 1][w - items[i - 1]["weight"]] + items[i - 1]["value"]
-                if include > dp[i][w]:
-                    dp[i][w] = include
-
-    # Backtrack
-    selected = []
-    w = W
+        wt, val = items[i - 1]["weight"], items[i - 1]["value"]
+        for w in range(cap + 1):
+            dp[i][w] = max(dp[i - 1][w], dp[i - 1][w - wt] + val) if wt <= w else dp[i - 1][w]
+    selected, w = [], cap
     for i in range(n, 0, -1):
         if dp[i][w] != dp[i - 1][w]:
             selected.append(items[i - 1])
             w -= items[i - 1]["weight"]
-
+    selected.reverse()
     return {
-        "selected_supplies": [s["name"] for s in selected],
-        "total_weight": sum(s["weight"] for s in selected),
-        "capacity": capacity
+        "selected_supplies": [x["name"] for x in selected],
+        "total_weight": sum(x["weight"] for x in selected),
+        "total_value": dp[n][cap],
+        "capacity": cap,
     }
