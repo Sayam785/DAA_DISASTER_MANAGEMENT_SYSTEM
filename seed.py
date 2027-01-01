@@ -1,119 +1,86 @@
-"""Isolated bootstrap seed script for ResQFlow 4.0.
-
-Populates master/config tables ONLY when empty — zero seed constants leak into runtime engines or UI.
-Run standalone via: `python seed.py`
-"""
+"""Loads verified real Dehradun reference data ONLY (zero fake users, zero dummy incidents, zero random advisories)."""
 
 from __future__ import annotations
 
 import json
-import secrets
-import time
 from datetime import datetime
+from pathlib import Path
 
-from werkzeug.security import generate_password_hash
-
-from config import Settings
 from db import get_db
 
+NETWORK_JSON = Path(__file__).resolve().parent / "data" / "dehradun_network.json"
+
 DEFAULT_SETTINGS: list[tuple[str, str, str]] = [
-    ("app_name", "ResQFlow", "Platform display name"),
-    ("region_name", "Dehradun District", "Operational jurisdiction label"),
-    ("tracking_prefix", "DDN", "Prefix for generated incident tracking codes"),
-    ("emergency_speed_kmh", "35", "Assumed emergency dispatch speed for ETA estimates"),
-    ("skill_match_boost_km", "3.0", "Effective distance boost for skill-matched responders"),
-    ("helpline_emergency", "112", "Primary national emergency helpline"),
-    ("helpline_deoc", "1077", "District Emergency Operations Center helpline"),
-    ("helpline_ambulance", "108", "Emergency ambulance helpline"),
-    ("helpline_fire", "101", "Fire and rescue helpline"),
-    ("sla_critical_min", "15", "SLA target (minutes) for critical/emergency incidents"),
-    ("sla_high_min", "30", "SLA target (minutes) for high-severity incidents (7-8)"),
-    ("sla_standard_min", "60", "SLA target (minutes) for standard incidents (1-6)"),
-    ("require_photo_proof", "false", "Require at least one proof photo when citizens submit reports"),
-    ("max_evidence_per_report", "3", "Maximum proof photos allowed per report"),
-    ("supply_truck_capacity", "20", "Default supply knapsack capacity in weight units"),
-    ("default_map_zoom", "12", "Initial Leaflet GIS map zoom level"),
+    ("app_name", "Dehradun DEOC", "Operations portal display title"),
+    ("region_name", "Dehradun District, Uttarakhand", "Operational jurisdiction"),
+    ("office_address", "Collectorate Compound, Dehradun – 248001", "District Emergency Operations Center address"),
+    ("tracking_prefix", "DDN", "Case reference prefix"),
+    ("emergency_speed_kmh", "35", "Fallback emergency vehicle speed (km/h)"),
+    ("skill_match_boost_km", "3.0", "Priority preference (km equivalent) for matching response specialty"),
+    ("helpline_emergency", "112", "National Emergency Response Support System"),
+    ("helpline_deoc", "1077", "District Emergency Operations Center (Toll-Free)"),
+    ("helpline_deoc_landline", "0135-2726066", "Dehradun Collectorate Control Room"),
+    ("helpline_ambulance", "108", "Emergency Medical Ambulance"),
+    ("helpline_fire", "101", "Fire & Rescue Services"),
+    ("helpline_usdma", "0135-2664317", "Uttarakhand State Disaster Management Authority"),
+    ("sla_critical_min", "15", "Target response time for life-threatening incidents (minutes)"),
+    ("sla_high_min", "30", "Target response time for high-severity incidents (minutes)"),
+    ("sla_standard_min", "60", "Target response time for standard incidents (minutes)"),
+    ("require_photo_proof", "false", "Require at least one scene photo when citizens file reports"),
+    ("max_evidence_per_report", "3", "Maximum proof photos allowed per upload"),
+    ("supply_truck_capacity", "20", "Standard relief vehicle load capacity (units)"),
+    ("default_map_zoom", "12", "Initial map zoom level"),
 ]
 
-DEFAULT_LOCATIONS: list[tuple[str, float, float, str]] = [
-    ("Clock Tower",   30.3254, 78.0439, "Z-01"),
-    ("ISBT",          30.3158, 78.0322, "Z-02"),
-    ("Rajpur Road",   30.3397, 78.0680, "Z-03"),
-    ("Prem Nagar",    30.3078, 77.9946, "Z-04"),
-    ("Jakhan",        30.3512, 78.0735, "Z-05"),
-    ("Sahastradhara", 30.3780, 78.1120, "Z-06"),
-    ("Ballupur",      30.3290, 78.0795, "Z-07"),
-    ("Clement Town",  30.2910, 78.0120, "Z-08"),
-    ("Dalanwala",     30.3189, 78.0580, "Z-09"),
-    ("Raipur",        30.3630, 78.0840, "Z-10"),
-]
-
-DEFAULT_ROADS: list[tuple[str, str, float, str]] = [
-    ("Clock Tower", "ISBT", 3.2, "Arterial"),
-    ("Clock Tower", "Rajpur Road", 3.8, "Arterial"),
-    ("Clock Tower", "Dalanwala", 1.5, "Collector"),
-    ("Clock Tower", "Ballupur", 4.1, "Arterial"),
-    ("ISBT", "Prem Nagar", 5.6, "Highway"),
-    ("ISBT", "Clement Town", 6.2, "Highway"),
-    ("ISBT", "Dalanwala", 2.8, "Collector"),
-    ("Rajpur Road", "Jakhan", 3.3, "Arterial"),
-    ("Rajpur Road", "Ballupur", 2.5, "Collector"),
-    ("Rajpur Road", "Raipur", 5.1, "Arterial"),
-    ("Jakhan", "Sahastradhara", 5.8, "Hill Road"),
-    ("Jakhan", "Raipur", 3.9, "Connector"),
-    ("Sahastradhara", "Raipur", 4.2, "Hill Road"),
-    ("Prem Nagar", "Clement Town", 4.8, "Bypass"),
-    ("Ballupur", "Dalanwala", 2.9, "Collector"),
-    ("Ballupur", "Raipur", 4.6, "Arterial"),
-    ("Dalanwala", "Rajpur Road", 3.1, "Collector"),
+# Verified real Dehradun emergency hospitals & civic staging grounds (occupied starts at 0!)
+VERIFIED_FACILITIES: list[tuple[str, str, str, str, float, float, int, str]] = [
+    ("Govt. Doon Medical College Hospital", "Hospital", "Clock Tower", "New Road, Race Course, Dehradun – 248001", 30.3165, 78.0443, 500, "0135-2726020"),
+    ("Pt. Deen Dayal Upadhyaya (Coronation) Hospital", "Hospital", "Survey Chowk", "Curzon Road, Dalanwala, Dehradun – 248001", 30.3204, 78.0519, 250, "0135-2653984"),
+    ("Shri Mahant Indiresh Hospital", "Hospital", "Railway Station", "Patel Nagar, Dehradun – 248001", 30.3160, 78.0322, 600, "0135-6672600"),
+    ("Max Super Speciality Hospital", "Hospital", "Malsi / Rajpur", "Mussoorie Diversion Rd, Malsi, Dehradun – 248001", 30.3642, 78.0785, 220, "0135-7193333"),
+    ("CMI Hospital (Combined Medical Institute)", "Hospital", "Dalanwala", "54 Haridwar Road, Race Course, Dehradun – 248001", 30.3135, 78.0531, 140, "0135-2720238"),
+    ("Parade Ground Emergency Staging Area", "Staging Ground", "Survey Chowk", "Lansdowne Chowk / Parade Ground, Dehradun – 248001", 30.3245, 78.0481, 1000, "0135-2726066"),
 ]
 
 DEFAULT_SKILL_GROUPS: list[tuple[str, int, int, str]] = [
-    ("Medical", 9, 4, "EMT, triage, and trauma stabilization"),
-    ("NDRF", 10, 5, "Heavy rescue, collapse, and flood response"),
-    ("Rescue", 8, 3, "General extraction and evacuation"),
-    ("Logistics", 6, 2, "Relief distribution and staging"),
-    ("Firefighting", 9, 4, "Fire suppression and hazmat containment"),
-    ("Search", 7, 3, "Missing persons and landslide search"),
-    ("Transport", 5, 2, "Evacuation vehicles and ambulance shuttle"),
-    ("Comms", 6, 3, "Field radio and DEOC relay"),
+    ("Medical & Trauma", 9, 4, "EMT, ambulance triage, and first response"),
+    ("SDRF / Heavy Rescue", 10, 5, "Collapse, flood, and landslide extraction"),
+    ("Fire & Hazmat", 9, 4, "Fire suppression and hazardous material response"),
+    ("Search & Evacuation", 8, 3, "Missing-person search and evacuation"),
+    ("Relief & Logistics", 6, 2, "Food, water, shelter, and supply distribution"),
+    ("Traffic & Access", 5, 2, "Road clearance and corridor control"),
+    ("Communications", 6, 3, "Field radio and control-room coordination"),
 ]
 
 DEFAULT_CATEGORIES: list[tuple[str, int, list[str], int]] = [
-    ("Fire", 12, ["Firefighting", "Medical", "Rescue"], 15),
-    ("Flood", 15, ["NDRF", "Rescue", "Logistics", "Medical"], 15),
-    ("Earthquake", 18, ["NDRF", "Rescue", "Search", "Medical"], 15),
-    ("Landslide", 14, ["Search", "Rescue", "NDRF", "Transport"], 30),
-    ("Medical", 10, ["Medical", "Transport", "Comms"], 15),
-    ("Accident", 8, ["Medical", "Rescue", "Transport"], 15),
-    ("Other", 10, ["Rescue", "Logistics"], 60),
+    ("Road Accident", 10, ["Medical & Trauma", "Traffic & Access", "SDRF / Heavy Rescue"], 15),
+    ("Fire Emergency", 14, ["Fire & Hazmat", "Medical & Trauma", "SDRF / Heavy Rescue"], 15),
+    ("Flood / Waterlogging", 16, ["SDRF / Heavy Rescue", "Search & Evacuation", "Relief & Logistics", "Medical & Trauma"], 15),
+    ("Landslide / Slope Failure", 15, ["SDRF / Heavy Rescue", "Search & Evacuation", "Traffic & Access"], 20),
+    ("Earthquake / Collapse", 18, ["SDRF / Heavy Rescue", "Search & Evacuation", "Medical & Trauma", "Communications"], 15),
+    ("Medical Emergency", 10, ["Medical & Trauma", "Traffic & Access"], 15),
+    ("Fallen Tree / Road Block", 8, ["Traffic & Access", "Relief & Logistics"], 30),
+    ("Public Safety / Other", 10, ["Relief & Logistics", "Communications"], 60),
 ]
 
 DEFAULT_SUPPLIES: list[tuple[str, int, int, str]] = [
-    ("Water", 9, 5, "crate"),
-    ("Blankets", 6, 3, "pack"),
-    ("First Aid", 8, 2, "kit"),
-    ("Food", 7, 4, "ration"),
-    ("Ropes", 5, 2, "coil"),
-    ("Flashlights", 6, 1, "unit"),
+    ("Drinking Water", 9, 5, "crate"),
+    ("First Aid Kits", 9, 2, "kit"),
+    ("Oxygen Cylinders", 10, 6, "cylinder"),
     ("Stretchers", 8, 4, "unit"),
-    ("Fire Gear", 9, 5, "set"),
-    ("Oxygen", 10, 6, "cylinder"),
+    ("Fire Suppression Gear", 9, 5, "set"),
+    ("Dry Ration Packs", 7, 4, "pack"),
+    ("Blankets", 6, 3, "bundle"),
+    ("Rescue Ropes", 7, 2, "coil"),
+    ("Emergency Lighting", 6, 1, "unit"),
     ("Sandbags", 7, 5, "bundle"),
 ]
 
-DEFAULT_SHELTERS: list[tuple[str, str, str, int, int, str]] = [
-    ("Doon Medical College Hospital", "Hospital", "Clock Tower", 240, 148, "0135-2726000"),
-    ("ISBT Emergency Relief Camp", "Relief Camp", "ISBT", 320, 95, "0135-2641077"),
-    ("Rajpur Govt. School Shelter", "Shelter", "Rajpur Road", 180, 42, "0135-2734100"),
-    ("Prem Nagar Community Hall", "Shelter", "Prem Nagar", 150, 28, "0135-2770200"),
-    ("Sahastradhara Transit Camp", "Relief Camp", "Sahastradhara", 120, 84, "0135-2785100"),
-    ("Raipur PHC & Trauma Center", "Hospital", "Raipur", 90, 31, "0135-2788108"),
-]
 
-
-def seed_if_empty() -> None:
-    """Seed configuration & reference catalogs only where empty; never overwrites user/live data."""
+def seed_reference_data() -> None:
+    """Seed ONLY verified Dehradun reference geography, real hospitals, and operational catalogs.
+    Leaves users, field units, incidents, advisories, and road closures COMPLETELY EMPTY on fresh install.
+    """
     now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     with get_db(commit=True) as conn:
         for k, v, desc in DEFAULT_SETTINGS:
@@ -122,27 +89,23 @@ def seed_if_empty() -> None:
                 (k, v, desc, now),
             )
 
-        if conn.execute("SELECT COUNT(*) FROM locations").fetchone()[0] == 0:
-            for name, lat, lon, zc in DEFAULT_LOCATIONS:
+        if conn.execute("SELECT COUNT(*) FROM locations").fetchone()[0] == 0 and NETWORK_JSON.is_file():
+            net = json.loads(NETWORK_JSON.read_text(encoding="utf-8"))
+            for loc in net.get("locations", []):
                 conn.execute(
-                    "INSERT INTO locations (name, lat, lon, zone_code, created_at) VALUES (?, ?, ?, ?, ?)",
-                    (name, lat, lon, zc, now),
+                    "INSERT INTO locations (name, lat, lon, zone_code, landmark, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                    (loc["name"], loc["lat"], loc["lon"], loc.get("zone_code", ""), loc.get("landmark", ""), now),
                 )
-
-        if conn.execute("SELECT COUNT(*) FROM roads").fetchone()[0] == 0:
-            for a, b, dist, rtype in DEFAULT_ROADS:
-                u, v = (a, b) if a < b else (b, a)
+            for rd in net.get("roads", []):
+                u, v = (rd["loc_a"], rd["loc_b"]) if rd["loc_a"] < rd["loc_b"] else (rd["loc_b"], rd["loc_a"])
                 conn.execute(
-                    "INSERT OR IGNORE INTO roads (loc_a, loc_b, distance_km, road_type, created_at) VALUES (?, ?, ?, ?, ?)",
-                    (u, v, dist, rtype, now),
+                    "INSERT OR IGNORE INTO roads (loc_a, loc_b, road_name, distance_km, typical_min, geometry_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (u, v, rd.get("road_name", ""), float(rd["distance_km"]), float(rd.get("typical_min", 5.0)), json.dumps(rd.get("geometry", [])), now),
                 )
 
         if conn.execute("SELECT COUNT(*) FROM skill_groups").fetchone()[0] == 0:
             for name, val, cost, desc in DEFAULT_SKILL_GROUPS:
-                conn.execute(
-                    "INSERT INTO skill_groups (name, value_score, cost_units, description) VALUES (?, ?, ?, ?)",
-                    (name, val, cost, desc),
-                )
+                conn.execute("INSERT INTO skill_groups (name, value_score, cost_units, description) VALUES (?, ?, ?, ?)", (name, val, cost, desc))
 
         if conn.execute("SELECT COUNT(*) FROM disaster_categories").fetchone()[0] == 0:
             for name, budget, prefs, sla in DEFAULT_CATEGORIES:
@@ -153,57 +116,11 @@ def seed_if_empty() -> None:
 
         if conn.execute("SELECT COUNT(*) FROM supply_catalog").fetchone()[0] == 0:
             for name, val, wt, unit in DEFAULT_SUPPLIES:
-                conn.execute(
-                    "INSERT INTO supply_catalog (name, value_score, weight_units, unit_label) VALUES (?, ?, ?, ?)",
-                    (name, val, wt, unit),
-                )
+                conn.execute("INSERT INTO supply_catalog (name, value_score, weight_units, unit_label) VALUES (?, ?, ?, ?)", (name, val, wt, unit))
 
         if conn.execute("SELECT COUNT(*) FROM shelters").fetchone()[0] == 0:
-            for name, kind, loc, cap, occ, phone in DEFAULT_SHELTERS:
+            for name, kind, loc, addr, lat, lon, cap, phone in VERIFIED_FACILITIES:
                 conn.execute(
-                    "INSERT INTO shelters (name, kind, location, capacity, occupied, contact_phone, status, updated_at) VALUES (?, ?, ?, ?, ?, ?, 'Open', ?)",
-                    (name, kind, loc, cap, occ, phone, now),
+                    "INSERT INTO shelters (name, kind, location, address, lat, lon, capacity, occupied, contact_phone, status, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, 'Open', ?)",
+                    (name, kind, loc, addr, lat, lon, cap, phone, now),
                 )
-
-        if conn.execute("SELECT COUNT(*) FROM public_alerts").fetchone()[0] == 0:
-            conn.execute(
-                "INSERT INTO public_alerts (title, message, severity, target_location, issued_by, is_active, created_at) VALUES (?, ?, 'Info', 'All Sectors', ?, 1, ?)",
-                ("24x7 Emergency Operations Active", "For immediate life-threatening emergencies call 112 or 1077. Attach clear scene photo proof when submitting reports for faster verification.", Settings.BOOTSTRAP_ADMIN_USER, now),
-            )
-
-        if conn.execute("SELECT COUNT(*) FROM users").fetchone()[0] == 0:
-            admin_pw = Settings.BOOTSTRAP_ADMIN_PASS or "admin123"
-            demo_pw = Settings.BOOTSTRAP_DEMO_PASS or "1234"
-            if not Settings.BOOTSTRAP_ADMIN_PASS:
-                print(f"  [seed] Initialized default admin '{Settings.BOOTSTRAP_ADMIN_USER}' (set RESQFLOW_ADMIN_PASS in .env to override).")
-            conn.execute(
-                "INSERT INTO users (username, password_hash, role, full_name, phone, created_at) VALUES (?, ?, 'admin', 'District EOC Commander', '1077', ?)",
-                (Settings.BOOTSTRAP_ADMIN_USER, generate_password_hash(admin_pw), now),
-            )
-            for i in range(1, 6):
-                conn.execute(
-                    "INSERT INTO users (username, password_hash, role, full_name, phone, created_at) VALUES (?, ?, 'user', ?, '', ?)",
-                    (f"user{i}", generate_password_hash(demo_pw), f"Citizen User {i}", now),
-                )
-            for i in range(101, 121):
-                conn.execute(
-                    "INSERT INTO users (username, password_hash, role, full_name, phone, created_at) VALUES (?, ?, 'volunteer', ?, '', ?)",
-                    (f"v{i}", generate_password_hash(demo_pw), f"Responder {i}", now),
-                )
-
-        if conn.execute("SELECT COUNT(*) FROM volunteers").fetchone()[0] == 0:
-            groups = [r[0] for r in conn.execute("SELECT name FROM skill_groups ORDER BY name").fetchall()]
-            locs = [r[0] for r in conn.execute("SELECT name FROM locations ORDER BY name").fetchall()]
-            if groups and locs:
-                for i in range(101, 121):
-                    conn.execute(
-                        "INSERT INTO volunteers (id, name, skill_group, location, is_available, mission_stage) VALUES (?, ?, ?, ?, 1, 'Standby')",
-                        (f"v{i}", f"Personnel {i}", groups[i % len(groups)], locs[i % len(locs)]),
-                    )
-
-
-if __name__ == "__main__":
-    from db import init_db
-    init_db()
-    seed_if_empty()
-    print("Seed completed cleanly (existing rows preserved).")

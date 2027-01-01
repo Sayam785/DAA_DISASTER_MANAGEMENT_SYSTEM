@@ -1,4 +1,4 @@
-"""ResQFlow 4.0 — Normalized 17-table SQLite WAL layer with non-destructive migrations & DB-driven config."""
+"""Clean SQLite WAL persistence layer for ResQFlow Production Edition."""
 
 from __future__ import annotations
 
@@ -11,7 +11,6 @@ from datetime import datetime
 from typing import Any, Iterator
 
 from config import Settings
-
 
 _init_lock = threading.Lock()
 
@@ -34,84 +33,6 @@ def get_db(*, commit: bool = False) -> Iterator[sqlite3.Connection]:
         conn.close()
 
 
-def _table_columns(conn: sqlite3.Connection, table: str) -> set[str]:
-    return {row["name"] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
-
-
-def _add_col_if_missing(conn: sqlite3.Connection, table: str, column: str, definition: str) -> None:
-    if column not in _table_columns(conn, table):
-        conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
-
-
-def _migrate_disasters_for_rejection(conn: sqlite3.Connection) -> None:
-    """Non-destructively widen disasters.status CHECK to include 'Rejected' and add rejection_reason."""
-    row = conn.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='disasters'").fetchone()
-    if not row:
-        return
-    sql_txt = row["sql"] or ""
-    cols = _table_columns(conn, "disasters")
-    if "'Rejected'" in sql_txt and "rejection_reason" in cols and "tracking_code" in cols:
-        return
-
-    conn.execute("PRAGMA foreign_keys = OFF")
-    conn.execute(
-        """
-        CREATE TABLE disasters_v4 (
-            id                INTEGER PRIMARY KEY AUTOINCREMENT,
-            tracking_code     TEXT UNIQUE,
-            type              TEXT NOT NULL,
-            severity          INTEGER NOT NULL CHECK(severity BETWEEN 1 AND 10),
-            is_emergency      INTEGER NOT NULL DEFAULT 0 CHECK(is_emergency IN (0, 1)),
-            people_affected   INTEGER NOT NULL DEFAULT 1 CHECK(people_affected >= 0),
-            volunteers_needed INTEGER NOT NULL DEFAULT 1 CHECK(volunteers_needed BETWEEN 1 AND 50),
-            supplies_needed   TEXT NOT NULL DEFAULT '',
-            description       TEXT NOT NULL DEFAULT '',
-            reported_by       TEXT NOT NULL,
-            location          TEXT NOT NULL,
-            status            TEXT NOT NULL DEFAULT 'Pending' CHECK(status IN ('Pending', 'Verified', 'InProgress', 'OnScene', 'Resolved', 'Rejected')),
-            sla_minutes       INTEGER NOT NULL DEFAULT 60,
-            verified_by       TEXT,
-            rejection_reason  TEXT,
-            closure_notes     TEXT,
-            created_at        TEXT NOT NULL,
-            created_epoch     REAL NOT NULL,
-            resolved_at       TEXT
-        )
-        """
-    )
-    existing = conn.execute("SELECT * FROM disasters ORDER BY id").fetchall()
-    for r in existing:
-        keys = set(r.keys())
-        did = int(r["id"])
-        tcode = (r["tracking_code"] if "tracking_code" in keys and r["tracking_code"] else f"INC-{datetime.now().year}-{did:04d}")
-        conn.execute(
-            """
-            INSERT INTO disasters_v4 (
-                id, tracking_code, type, severity, is_emergency, people_affected,
-                volunteers_needed, supplies_needed, description, reported_by, location,
-                status, sla_minutes, verified_by, rejection_reason, closure_notes,
-                created_at, created_epoch, resolved_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                did, tcode, r["type"], int(r["severity"]), 1 if int(r["is_emergency"]) else 0,
-                int(r["people_affected"]) if "people_affected" in keys and r["people_affected"] is not None else 1,
-                int(r["volunteers_needed"]), r["supplies_needed"] or "", r["description"] or "",
-                r["reported_by"], r["location"], r["status"],
-                int(r["sla_minutes"]) if "sla_minutes" in keys and r["sla_minutes"] else 60,
-                r["verified_by"] if "verified_by" in keys else None,
-                r["rejection_reason"] if "rejection_reason" in keys else None,
-                r["closure_notes"] if "closure_notes" in keys else None,
-                r["created_at"], float(r["created_epoch"]), r["resolved_at"],
-            ),
-        )
-    conn.execute("DROP TABLE disasters")
-    conn.execute("ALTER TABLE disasters_v4 RENAME TO disasters")
-    conn.execute("CREATE INDEX IF NOT EXISTS idx_disasters_status ON disasters(status)")
-    conn.execute("CREATE INDEX IF NOT EXISTS idx_disasters_reported_by ON disasters(reported_by)")
-    conn.execute("PRAGMA foreign_keys = ON")
-
-
 def init_db() -> None:
     with _init_lock:
         Settings.DB_PATH.parent.mkdir(parents=True, exist_ok=True)
@@ -119,19 +40,15 @@ def init_db() -> None:
         with get_db(commit=True) as conn:
             if Settings.SCHEMA_PATH.is_file():
                 conn.executescript(Settings.SCHEMA_PATH.read_text(encoding="utf-8"))
-            _add_col_if_missing(conn, "users", "full_name", "TEXT NOT NULL DEFAULT ''")
-            _add_col_if_missing(conn, "users", "phone", "TEXT NOT NULL DEFAULT ''")
-            _add_col_if_missing(conn, "users", "last_login_at", "TEXT")
-            _add_col_if_missing(conn, "volunteers", "mission_stage", "TEXT NOT NULL DEFAULT 'Standby'")
-            _add_col_if_missing(conn, "blocked_roads", "reason", "TEXT NOT NULL DEFAULT 'Emergency closure'")
-            _migrate_disasters_for_rejection(conn)
-
-        if Settings.AUTO_SEED_ON_EMPTY_DB:
-            from seed import seed_if_empty
-            seed_if_empty()
+        # Load ONLY verified reference data (locations, real road geometries, hospitals, catalogs) — ZERO fake users/incidents/alerts
+        from seed import seed_reference_data
+        seed_reference_data()
 
 
-# ---- DB-Driven Configuration & Catalog Loaders (Zero Hardcoded Constants!) ----
+def has_admin_account(conn: sqlite3.Connection) -> bool:
+    return conn.execute("SELECT COUNT(*) FROM users WHERE role = 'admin'").fetchone()[0] > 0
+
+
 def get_app_settings(conn: sqlite3.Connection) -> dict[str, str]:
     return {r["key"]: r["value"] for r in conn.execute("SELECT key, value FROM app_settings").fetchall()}
 
@@ -152,9 +69,7 @@ def get_setting_float(settings: dict[str, str], key: str, default: float) -> flo
 
 def get_setting_bool(settings: dict[str, str], key: str, default: bool = False) -> bool:
     raw = settings.get(key)
-    if raw is None:
-        return default
-    return raw.strip().lower() in ("1", "true", "yes", "on")
+    return default if raw is None else raw.strip().lower() in ("1", "true", "yes", "on")
 
 
 def get_disaster_categories(conn: sqlite3.Connection, *, active_only: bool = True) -> dict[str, dict[str, Any]]:
@@ -190,7 +105,7 @@ def get_supply_catalog(conn: sqlite3.Connection) -> dict[str, dict[str, Any]]:
 
 
 def get_locations(conn: sqlite3.Connection) -> list[dict[str, Any]]:
-    return [dict(r) for r in conn.execute("SELECT name, lat, lon, zone_code FROM locations ORDER BY name").fetchall()]
+    return [dict(r) for r in conn.execute("SELECT name, lat, lon, zone_code, landmark FROM locations ORDER BY name").fetchall()]
 
 
 def compute_sla_minutes(settings: dict[str, str], severity: int, is_emergency: bool, category_default: int = 60) -> int:
@@ -202,9 +117,8 @@ def compute_sla_minutes(settings: dict[str, str], severity: int, is_emergency: b
 
 
 def make_tracking_code(settings: dict[str, str], disaster_id: int, year: int | None = None) -> str:
-    prefix = (settings.get("tracking_prefix") or "INC").strip().upper()
-    yr = year or datetime.now().year
-    return f"{prefix}-{yr}-{disaster_id:04d}"
+    prefix = (settings.get("tracking_prefix") or "DDN").strip().upper()
+    return f"{prefix}-{year or datetime.now().year}-{disaster_id:04d}"
 
 
 def log_audit(conn: sqlite3.Connection, actor: str, actor_role: str, action: str, target: str = "", details: str = "", ip_address: str = "") -> None:
@@ -219,22 +133,6 @@ def add_timeline(conn: sqlite3.Connection, disaster_id: int, stage: str, actor: 
         "INSERT INTO incident_timeline (disaster_id, stage, actor, actor_role, note, created_at) VALUES (?, ?, ?, ?, ?, ?)",
         (disaster_id, stage, actor, actor_role, str(note)[:300], datetime.now().strftime("%Y-%m-%d %H:%M:%S")),
     )
-
-
-def list_tables_metadata(conn: sqlite3.Connection) -> list[dict[str, Any]]:
-    """Introspect live SQLite schema dynamically (no hardcoded table list!)."""
-    names = [
-        r[0] for r in conn.execute(
-            "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
-        ).fetchall()
-    ]
-    out = []
-    for tbl in names:
-        cnt = conn.execute(f'SELECT COUNT(*) FROM "{tbl}"').fetchone()[0]
-        pks = [c["name"] for c in conn.execute(f'PRAGMA table_info("{tbl}")').fetchall() if c["pk"] > 0]
-        fks = [f"{fk['from']} -> {fk['table']}({fk['to']})" for fk in conn.execute(f'PRAGMA foreign_key_list("{tbl}")').fetchall()]
-        out.append({"table": tbl, "rows": int(cnt), "primary_key": pks, "foreign_keys": fks})
-    return out
 
 
 def serialize_evidence(row: sqlite3.Row) -> dict[str, Any]:
@@ -256,7 +154,6 @@ def serialize_evidence(row: sqlite3.Row) -> dict[str, Any]:
 
 
 def serialize_disaster(row: sqlite3.Row, conn: sqlite3.Connection, *, include_internal: bool = True) -> dict[str, Any]:
-    keys = set(row.keys())
     did = int(row["id"])
     assigned = [r[0] for r in conn.execute("SELECT volunteer_id FROM disaster_assignments WHERE disaster_id = ? ORDER BY volunteer_id", (did,)).fetchall()]
     updates = [
@@ -272,17 +169,17 @@ def serialize_disaster(row: sqlite3.Row, conn: sqlite3.Connection, *, include_in
         for e in conn.execute("SELECT * FROM incident_evidence WHERE disaster_id = ? ORDER BY id ASC", (did,)).fetchall()
     ]
     created_epoch = float(row["created_epoch"])
-    sla_min = int(row["sla_minutes"]) if "sla_minutes" in keys and row["sla_minutes"] else 60
+    sla_min = int(row["sla_minutes"] or 60)
     elapsed_min = max(0.0, (time.time() - created_epoch) / 60.0)
     is_closed = row["status"] in ("Resolved", "Rejected")
 
     data: dict[str, Any] = {
         "id": did,
-        "tracking_code": row["tracking_code"] if "tracking_code" in keys and row["tracking_code"] else f"INC-{did:04d}",
+        "tracking_code": row["tracking_code"] or f"DDN-{did:04d}",
         "type": row["type"],
         "severity": int(row["severity"]),
         "is_emergency": bool(row["is_emergency"]),
-        "people_affected": int(row["people_affected"]) if "people_affected" in keys and row["people_affected"] is not None else 1,
+        "people_affected": int(row["people_affected"] or 1),
         "volunteers_needed": int(row["volunteers_needed"]),
         "assigned_count": len(assigned),
         "supplies_needed": row["supplies_needed"],
@@ -293,9 +190,9 @@ def serialize_disaster(row: sqlite3.Row, conn: sqlite3.Connection, *, include_in
         "sla_minutes": sla_min,
         "sla_remaining_min": round(sla_min - elapsed_min, 1) if not is_closed else 0.0,
         "sla_breached": (not is_closed) and (elapsed_min > sla_min),
-        "verified_by": row["verified_by"] if "verified_by" in keys else None,
-        "rejection_reason": row["rejection_reason"] if "rejection_reason" in keys else None,
-        "closure_notes": row["closure_notes"] if "closure_notes" in keys else None,
+        "verified_by": row["verified_by"],
+        "rejection_reason": row["rejection_reason"],
+        "closure_notes": row["closure_notes"],
         "timestamp": row["created_at"],
         "timestamp_epoch": created_epoch,
         "resolved_at": row["resolved_at"],
@@ -312,15 +209,15 @@ def serialize_disaster(row: sqlite3.Row, conn: sqlite3.Connection, *, include_in
 
 
 def serialize_volunteer(row: sqlite3.Row) -> dict[str, Any]:
-    keys = set(row.keys())
     return {
         "id": row["id"],
         "name": row["name"],
         "group": row["skill_group"],
         "location": row["location"],
+        "phone": row["phone"] if "phone" in row.keys() else "",
         "is_available": bool(row["is_available"]),
         "assigned_to": row["assigned_to"],
-        "mission_stage": row["mission_stage"] if "mission_stage" in keys and row["mission_stage"] else ("Standby" if row["is_available"] else "EnRoute"),
+        "mission_stage": row["mission_stage"] or ("Standby" if row["is_available"] else "EnRoute"),
         "admin_message": row["admin_message"],
         "gps": {"lat": row["gps_lat"], "lon": row["gps_lon"], "timestamp": row["gps_updated_at"]} if row["gps_lat"] is not None else None,
     }
@@ -329,11 +226,15 @@ def serialize_volunteer(row: sqlite3.Row) -> dict[str, Any]:
 def serialize_shelter(row: sqlite3.Row) -> dict[str, Any]:
     cap = int(row["capacity"])
     occ = int(row["occupied"])
+    keys = set(row.keys())
     return {
         "id": int(row["id"]),
         "name": row["name"],
         "kind": row["kind"],
         "location": row["location"],
+        "address": row["address"] if "address" in keys else "",
+        "lat": row["lat"] if "lat" in keys else None,
+        "lon": row["lon"] if "lon" in keys else None,
         "capacity": cap,
         "occupied": occ,
         "available_beds": max(0, cap - occ),
@@ -364,6 +265,6 @@ def get_blocked_edges(conn: sqlite3.Connection) -> list[tuple[str, str]]:
 
 def get_blocked_edge_details(conn: sqlite3.Connection) -> list[dict[str, str]]:
     return [
-        {"from": r["loc_a"], "to": r["loc_b"], "reason": r["reason"] if "reason" in r.keys() else "", "blocked_at": r["blocked_at"]}
+        {"from": r["loc_a"], "to": r["loc_b"], "reason": r["reason"], "blocked_at": r["blocked_at"]}
         for r in conn.execute("SELECT * FROM blocked_roads ORDER BY loc_a, loc_b").fetchall()
     ]

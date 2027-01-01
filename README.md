@@ -1,49 +1,35 @@
-# ResQFlow 4.0 — Real-Project Emergency Operations Center (Zero-Hardcode + Photo Proof)
+# Dehradun District Emergency Operations Center (ResQFlow)
 
-A clean, database-driven, role-segregated emergency response & DAA optimization platform built with **Flask**, **SQLite 3 (WAL + Foreign Keys, PostgreSQL-ready DDL)**, **OpenStreetMap + Leaflet**, and **SHA-256 verified photo evidence**.
+A clean, production-oriented emergency reporting, verification, dispatch, and live road-routing portal designed for district emergency operations centers — built with **Flask**, **SQLite 3 (WAL + Foreign Keys)**, **OpenStreetMap + Leaflet**, and **real Dehradun driving route geometries**.
 
-## Key Upgrades in 4.0
+## Key Features
 
-- **Zero Hardcoded Config, Graph, or Catalogs:** Sectors (`locations`), roads (`roads`), skill costs (`skill_groups`), emergency categories & SLA budgets (`disaster_categories`), supply weights (`supply_catalog`), helplines/speed/photo policy (`app_settings`), and runtime secrets (`.env`) are all DB/env-driven.
-- **Secure Photo Proof & Anti-Hoax Verification:**
-  - Citizens attach up to `max_evidence_per_report` genuine **JPEG / PNG / WEBP** photos (`report_proof`).
-  - Responders attach **on-scene proof photos** (`scene_proof`).
-  - Binary **magic-byte signature verification** rejects spoofed `.exe`/`.html`/`.svg` uploads.
-  - Stored on disk under random **UUID filenames** (`uploads/`, git-ignored) with **SHA-256 chain-of-custody checksum**.
-  - Streamed exclusively via RBAC-gated `GET /api/evidence/<id>` (`nosniff`, `Content-Security-Policy: sandbox`).
-  - Admins inspect full-resolution photos in a lightbox modal and either **Verify** or **Reject / False Alarm** with a mandatory audit reason.
-- **Strict 3-Role Isolation:**
-  - **Citizen (`user`):** Report Emergency (with photo proof), My Reports, Safe Shelters (Dijkstra-ranked), Safety Advisories.
-  - **Responder (`volunteer`):** Active Mission, Stage Progression (`En Route` → `On Scene` → `Stabilized`), Safe Route Map, On-Scene Photo Proof Upload, Field SitRep, Referral Shelters.
-  - **Admin / EOC (`admin`):** Symmetrical 4×2 Command Overview + charts + CSV SitRep export, Triage & Proof Verification (Max-Heap + SLA), GIS Map, Alerts & Shelters, **Master Data & Settings CRUD** (add sectors, roads, shelters, responders, edit settings live), Pure DAA Lab, Audit Ledger & Live Introspected System Design.
-
-## Modular Architecture
-
-| File | Responsibility |
-|---|---|
-| `config.py` / `.env.example` | Environment configuration loader |
-| `schema.sql` / `db.py` | **17 normalized relational tables**, WAL mode, non-destructive migration, live schema introspection |
-| `seed.py` | Isolated bootstrap seed script (runs only on empty tables; zero fake incidents inserted) |
-| `evidence.py` | Magic-byte validator, UUID storage, SHA-256 checksum, safe path resolution |
-| `graph_engine.py`, `dijkstra_engine.py`, `priority_engine.py`, `unionfind_engine.py`, `optimisation_engine.py` | Pure parameterized algorithms (zero hardcoded city or catalog constants) |
-| `app.py` | Flask API factory, strict RBAC, rate limiting, security headers, Master Data CRUD |
+- **Clean First-Run Setup (Zero Hardcoded Passwords / Zero Dummy Data):**
+  - Fresh installations start with **0 fake users, 0 dummy incidents, 0 random advisories, and 0 fake occupied beds**.
+  - On first launch, an **Initial System Configuration** screen lets the agency create its primary administrator account and permanently locks afterward.
+- **Verified Real Dehradun Map & Street-Level Routes (`data/dehradun_network.json`):**
+  - **13 verified Dehradun areas** (`Clock Tower`, `Railway Station`, `ISBT Dehradun`, `Ballupur Chowk`, `Prem Nagar`, `Clement Town`, `Survey Chowk`, `Dalanwala`, `Rispana Bridge`, `Raipur`, `Jakhan`, `Malsi / Rajpur`, `Sahastradhara`).
+  - **22 real Dehradun arterial road corridors** (`Gandhi Road`, `Rajpur Road`, `Chakrata Road`, `Haridwar Bypass`, `Ring Road`, `Sahastradhara Road`, etc.) with real curved street polylines, real road distances, and travel times fetched via OSRM.
+  - **6 verified hospitals & staging grounds** with real addresses & phone numbers (Govt. Doon Medical College Hospital, Coronation Hospital, Shri Mahant Indiresh Hospital, Max Super Speciality Hospital, CMI Hospital, Parade Ground Staging Area).
+  - **Official helplines:** `112` (National Emergency), `1077` / `0135-2726066` (Dehradun DEOC), `108` (Ambulance), `101` (Fire & Rescue), `0135-2664317` (USDMA).
+- **Strict 3-Role Workspaces (Plain Government Language — Zero Technical Jargon):**
+  - **Citizen Portal:** Report an emergency with scene photo proof, track own cases, locate nearest open hospitals with real driving directions, view official advisories & road closures.
+  - **Field Unit Console:** View assigned mission, update status (`En Route` → `On Scene` → `Stabilized`), follow real curved open route map, upload on-scene photos, log field updates, check nearest referral hospitals.
+  - **Operations Officer (Admin) Console:** Operations Dashboard, Incident Queue (priority-ordered, photo verification lightbox, Verify / Dismiss / Dispatch Nearest Qualified / Resolve), Live Operations Map, Route & Resource Planner (Emergency Route Planner, Team & Relief Package Planner, Road Network Status, Essential Corridors), Alerts/Roads/Facilities management, Units & Directory (create field units, add hospitals, edit settings), and plain-English Activity Log.
+- **Photo Evidence Verification & Security:**
+  - Accepts genuine **JPEG / PNG / WEBP** photos verified via binary file signatures, stored under random UUID filenames (`uploads/`, git-ignored) with **SHA-256** integrity checksums and role-gated serving (`nosniff`, `CSP: sandbox`).
+  - PBKDF2 salted password hashing, `HttpOnly` / `SameSite=Lax` sessions, login rate limiting, strict role guards, XSS escaping, CSV formula protection.
 
 ## Quick Start
 
 ```powershell
-copy .env.example .env
 python -m pip install -r requirements.txt
 python app.py
 ```
 
-Or double-click `Run_ResQFlow.bat`. Open `http://127.0.0.1:5000`.
+Or double-click `Run_ResQFlow.bat`, open `http://127.0.0.1:5000`, and create your administrator account on the first-run setup screen.
 
-### Default Bootstrap Accounts *(created only on empty DB via `seed.py`; override in `.env`)*
-- **Admin / EOC:** `admin` / `admin123`
-- **Responders:** `v101`–`v120` / `1234`
-- **Citizens:** `user1`–`user5` / `1234` *(or self-register)*
-
-## Tests
+## Running Automated Tests
 
 ```powershell
 node --check frontend\script.js

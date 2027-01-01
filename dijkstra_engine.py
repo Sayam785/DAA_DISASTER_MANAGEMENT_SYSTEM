@@ -1,4 +1,4 @@
-"""Pure shortest-path engines: Dijkstra O((V+E) log V), A* Search (Haversine), and comparison."""
+"""Pure shortest-path routing with real street-level geometry, road names, and travel times."""
 
 from __future__ import annotations
 
@@ -16,6 +16,32 @@ def reconstruct_path(prev: dict[str, str | None], source: str, target: str) -> l
         cur = prev.get(cur)
     path.reverse()
     return path if (path and path[0] == source) else []
+
+
+def _route_geometry_and_steps(graph: CityGraph, path: list[str]) -> tuple[list[list[float]], list[dict[str, object]], float]:
+    """Assemble real curved street polyline and road-by-road steps along `path`."""
+    poly: list[list[float]] = []
+    steps: list[dict[str, object]] = []
+    total_min = 0.0
+    for i in range(len(path) - 1):
+        u, v = path[i], path[i + 1]
+        meta = graph.get_edge_meta(u, v)
+        seg = graph.get_edge_geometry_oriented(u, v)
+        if seg:
+            poly.extend(seg if i == 0 else seg[1:])
+        steps.append({
+            "from": u,
+            "to": v,
+            "road_name": meta.get("road_name") or f"{u} – {v}",
+            "distance_km": meta["distance_km"],
+            "typical_min": meta["typical_min"],
+        })
+        total_min += float(meta["typical_min"])
+    if not poly and path:
+        c = graph.get_coordinates(path[0])
+        if c:
+            poly = [[c["lat"], c["lon"]]]
+    return poly, steps, round(total_min, 1)
 
 
 def _path_coords(graph: CityGraph, path: list[str]) -> list[dict[str, object]]:
@@ -42,14 +68,14 @@ def dijkstra(
     dist[source] = 0.0
     heap: list[tuple[float, str]] = [(0.0, source)]
     visited: set[str] = set()
-    explored_order: list[str] = []
+    explored: list[str] = []
 
     while heap:
         d, u = heapq.heappop(heap)
         if u in visited:
             continue
         visited.add(u)
-        explored_order.append(u)
+        explored.append(u)
         if target is not None and u == target:
             break
         for nbr, w in graph.get_neighbors(u, blocked_edges):
@@ -60,7 +86,7 @@ def dijkstra(
                 dist[nbr] = nd
                 prev[nbr] = u
                 heapq.heappush(heap, (nd, nbr))
-    return dist, prev, explored_order
+    return dist, prev, explored
 
 
 def astar(
@@ -70,7 +96,6 @@ def astar(
     *,
     blocked_edges: Iterable[tuple[str, str]] | None = None,
 ) -> tuple[float, dict[str, str | None], list[str]]:
-    """A* search with admissible Haversine distance heuristic (guaranteed optimal shortest path)."""
     nodes = graph.get_all_nodes()
     g_score = {n: float("inf") for n in nodes}
     prev: dict[str, str | None] = {n: None for n in nodes}
@@ -79,16 +104,16 @@ def astar(
     g_score[source] = 0.0
     heap: list[tuple[float, float, str]] = [(graph.heuristic_km(source, target), 0.0, source)]
     closed: set[str] = set()
-    explored_order: list[str] = []
+    explored: list[str] = []
 
     while heap:
         _, g_u, u = heapq.heappop(heap)
         if u in closed:
             continue
         closed.add(u)
-        explored_order.append(u)
+        explored.append(u)
         if u == target:
-            return g_u, prev, explored_order
+            return g_u, prev, explored
         for nbr, w in graph.get_neighbors(u, blocked_edges):
             if nbr in closed:
                 continue
@@ -96,9 +121,8 @@ def astar(
             if tentative < g_score[nbr]:
                 g_score[nbr] = tentative
                 prev[nbr] = u
-                f = tentative + graph.heuristic_km(nbr, target)
-                heapq.heappush(heap, (f, tentative, nbr))
-    return float("inf"), prev, explored_order
+                heapq.heappush(heap, (tentative + graph.heuristic_km(nbr, target), tentative, nbr))
+    return float("inf"), prev, explored
 
 
 def find_shortest_path(
@@ -107,83 +131,54 @@ def find_shortest_path(
     target: str,
     *,
     blocked_edges: Iterable[tuple[str, str]] | None = None,
-    algorithm: str = "dijkstra",
+    algorithm: str = "astar",
     speed_kmh: float = 35.0,
 ) -> dict[str, object]:
     if source not in graph.adjacency or target not in graph.adjacency:
-        return {"error": f"Unknown sector(s): '{source}' -> '{target}'", "path": [], "distance_km": None, "coordinates": []}
+        return {"error": "Select valid origin and destination areas.", "path": [], "distance_km": None, "geometry": [], "directions": []}
 
-    algo = (algorithm or "dijkstra").lower().strip()
-    if algo == "astar":
-        total, prev, explored = astar(graph, source, target, blocked_edges=blocked_edges)
-    else:
-        algo = "dijkstra"
-        dist, prev, explored = dijkstra(graph, source, target=target, blocked_edges=blocked_edges)
+    if algorithm == "dijkstra":
+        dist, prev, _ = dijkstra(graph, source, target=target, blocked_edges=blocked_edges)
         total = dist[target]
+    else:
+        total, prev, _ = astar(graph, source, target, blocked_edges=blocked_edges)
 
     path = [source] if source == target else reconstruct_path(prev, source, target)
     if not path:
         return {
-            "algorithm": algo,
-            "error": f"No open path between '{source}' and '{target}' (roads may be closed).",
+            "error": f"No open driving route available between {source} and {target} due to active road closures.",
             "path": [],
             "distance_km": None,
-            "coordinates": [],
-            "nodes_explored": len(explored),
-            "explored_order": explored,
+            "geometry": [],
+            "directions": [],
         }
-    safe_speed = max(1.0, float(speed_kmh))
+
+    geometry, directions, road_min = _route_geometry_and_steps(graph, path)
+    eta = road_min if road_min > 0 else round((total / max(1.0, speed_kmh)) * 60.0, 1)
     return {
-        "algorithm": algo,
+        "from": source,
+        "to": target,
         "path": path,
         "distance_km": round(total, 2),
-        "eta_minutes": round((total / safe_speed) * 60.0, 1),
-        "speed_kmh": safe_speed,
+        "eta_minutes": round(eta, 1),
         "coordinates": _path_coords(graph, path),
-        "steps": len(path) - 1,
-        "nodes_explored": len(explored),
-        "explored_order": explored,
-    }
-
-
-def compare_dijkstra_vs_astar(
-    graph: CityGraph,
-    source: str,
-    target: str,
-    *,
-    blocked_edges: Iterable[tuple[str, str]] | None = None,
-    speed_kmh: float = 35.0,
-) -> dict[str, object]:
-    dj = find_shortest_path(graph, source, target, blocked_edges=blocked_edges, algorithm="dijkstra", speed_kmh=speed_kmh)
-    ast = find_shortest_path(graph, source, target, blocked_edges=blocked_edges, algorithm="astar", speed_kmh=speed_kmh)
-    if dj.get("error"):
-        return {"error": dj["error"], "dijkstra": dj, "astar": ast}
-    d_n, a_n = int(dj["nodes_explored"]), int(ast["nodes_explored"])
-    saved_pct = round(((d_n - a_n) / d_n) * 100.0, 1) if d_n > 0 else 0.0
-    return {
-        "source": source,
-        "target": target,
-        "dijkstra": dj,
-        "astar": ast,
-        "paths_equal_cost": dj["distance_km"] == ast["distance_km"],
-        "astar_nodes_saved": d_n - a_n,
-        "astar_reduction_pct": saved_pct,
+        "geometry": geometry,
+        "directions": directions,
+        "segments": len(directions),
     }
 
 
 def rank_volunteers_by_distance(
     graph: CityGraph,
-    disaster_location: str,
+    incident_location: str,
     volunteer_locations: dict[str, str],
     *,
     blocked_edges: Iterable[tuple[str, str]] | None = None,
     speed_kmh: float = 35.0,
 ) -> list[dict[str, object]]:
-    """Single-source Dijkstra from incident site to rank all reachable responders O((V+E) log V)."""
-    if not volunteer_locations or disaster_location not in graph.adjacency:
+    if not volunteer_locations or incident_location not in graph.adjacency:
         return []
-    safe_speed = max(1.0, float(speed_kmh))
-    dist_map, prev_map, _ = dijkstra(graph, disaster_location, blocked_edges=blocked_edges)
+    dist_map, prev_map, _ = dijkstra(graph, incident_location, blocked_edges=blocked_edges)
     ranked: list[dict[str, object]] = []
     for vid, vloc in volunteer_locations.items():
         if vloc not in graph.adjacency:
@@ -191,15 +186,16 @@ def rank_volunteers_by_distance(
         d = dist_map.get(vloc, float("inf"))
         if d == float("inf"):
             continue
-        path = reconstruct_path(prev_map, disaster_location, vloc)
+        path = reconstruct_path(prev_map, incident_location, vloc)
         path.reverse()
+        _, _, road_min = _route_geometry_and_steps(graph, path)
+        eta = road_min if road_min > 0 else round((d / max(1.0, speed_kmh)) * 60.0, 1)
         ranked.append({
             "volunteer_id": vid,
             "location": vloc,
             "distance_km": round(d, 2),
-            "eta_minutes": round((d / safe_speed) * 60.0, 1),
+            "eta_minutes": round(eta, 1),
             "path": path,
-            "coordinates": _path_coords(graph, path),
         })
     ranked.sort(key=lambda x: (float(x["distance_km"]), str(x["volunteer_id"])))
     return ranked

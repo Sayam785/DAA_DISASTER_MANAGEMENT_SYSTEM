@@ -1,4 +1,8 @@
-"""ResQFlow 4.0 — Zero-Hardcode Emergency Operations Backend (Photo Proof + SHA-256 + 17-Table SQLite + 3-Role RBAC)."""
+"""ResQFlow — District Emergency Operations Center Backend (Production Edition).
+
+Zero hardcoded passwords, zero academic jargon, real Dehradun street-geometry routing,
+verified photo evidence with SHA-256 integrity, strict 3-role RBAC, and first-run admin setup.
+"""
 
 from __future__ import annotations
 
@@ -30,8 +34,8 @@ from db import (
     get_setting_int,
     get_skill_groups,
     get_supply_catalog,
+    has_admin_account,
     init_db,
-    list_tables_metadata,
     log_audit,
     make_tracking_code,
     serialize_alert,
@@ -40,28 +44,24 @@ from db import (
     serialize_shelter,
     serialize_volunteer,
 )
-from dijkstra_engine import (
-    compare_dijkstra_vs_astar,
-    dijkstra,
-    find_shortest_path,
-    rank_volunteers_by_distance,
-    reconstruct_path,
-)
+from dijkstra_engine import find_shortest_path, rank_volunteers_by_distance
 from evidence import delete_evidence_files, safe_resolve_evidence_path, validate_and_store_image
 from graph_engine import CityGraph, load_graph_from_db
 from optimisation_engine import get_supplies_allocation, knapsack_optimize
 from priority_engine import DisasterPriorityQueue
-from unionfind_engine import build_connectivity_map, check_pair_connectivity, kruskal_mst
+from unionfind_engine import build_connectivity_map, kruskal_mst
 
 _rate_lock = threading.Lock()
 _failed_logins: dict[str, deque[float]] = defaultdict(deque)
 
 EDITABLE_SETTINGS_KEYS = {
-    "app_name", "region_name", "tracking_prefix", "emergency_speed_kmh",
-    "skill_match_boost_km", "helpline_emergency", "helpline_deoc",
-    "helpline_ambulance", "helpline_fire", "sla_critical_min",
-    "sla_high_min", "sla_standard_min", "require_photo_proof",
-    "max_evidence_per_report", "supply_truck_capacity", "default_map_zoom",
+    "app_name", "region_name", "office_address", "tracking_prefix",
+    "emergency_speed_kmh", "skill_match_boost_km",
+    "helpline_emergency", "helpline_deoc", "helpline_deoc_landline",
+    "helpline_ambulance", "helpline_fire", "helpline_usdma",
+    "sla_critical_min", "sla_high_min", "sla_standard_min",
+    "require_photo_proof", "max_evidence_per_report",
+    "supply_truck_capacity", "default_map_zoom",
 }
 
 
@@ -95,34 +95,28 @@ def _clear_login_failures(key: str) -> None:
         _failed_logins.pop(key, None)
 
 
-def _rank_shelters_from(
+def _rank_facilities_from(
     graph: CityGraph,
     origin: str,
-    shelters: list[dict[str, Any]],
+    facilities: list[dict[str, Any]],
     blocked: list[tuple[str, str]],
     speed_kmh: float,
 ) -> list[dict[str, Any]]:
     if origin not in graph.adjacency:
-        return shelters
-    dist_map, prev_map, _ = dijkstra(graph, origin, blocked_edges=blocked)
+        return facilities
     enriched: list[dict[str, Any]] = []
-    for sh in shelters:
+    for sh in facilities:
         item = dict(sh)
-        d = dist_map.get(sh["location"], float("inf"))
-        if d < float("inf"):
-            path = [origin] if origin == sh["location"] else reconstruct_path(prev_map, origin, sh["location"])
-            item["distance_km"] = round(d, 2)
-            item["eta_minutes"] = round((d / max(1.0, speed_kmh)) * 60.0, 1)
-            item["route_path"] = path
-            item["route_coords"] = [
-                {"name": loc, "lat": graph.coordinates[loc]["lat"], "lon": graph.coordinates[loc]["lon"]}
-                for loc in path if loc in graph.coordinates
-            ]
+        rt = find_shortest_path(graph, origin, sh["location"], blocked_edges=blocked, speed_kmh=speed_kmh)
+        if rt.get("error"):
+            item.update({"distance_km": None, "eta_minutes": None, "route_path": [], "directions": []})
         else:
-            item["distance_km"] = None
-            item["eta_minutes"] = None
-            item["route_path"] = []
-            item["route_coords"] = []
+            item.update({
+                "distance_km": rt["distance_km"],
+                "eta_minutes": rt["eta_minutes"],
+                "route_path": rt["path"],
+                "directions": rt["directions"],
+            })
         enriched.append(item)
     enriched.sort(key=lambda x: (
         0 if x["status"] == "Open" and x["available_beds"] > 0 else 1,
@@ -146,7 +140,7 @@ def _store_uploaded_evidence(
     max_bytes = Settings.MAX_UPLOAD_MB * 1024 * 1024
     valid_files = [f for f in files if f and (f.filename or "").strip()]
     if len(valid_files) > max_count:
-        raise ValueError(f"You can attach at most {max_count} proof photo(s) at a time.")
+        raise ValueError(f"You can attach at most {max_count} photo(s) per upload.")
     stored_records: list[dict[str, Any]] = []
     stored_filenames: list[str] = []
     now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -204,7 +198,7 @@ def create_app() -> Flask:
 
     @app.errorhandler(413)
     def payload_too_large(_err):
-        return jsonify({"success": False, "error": f"Upload too large. Max photo size is {Settings.MAX_UPLOAD_MB} MB."}), 413
+        return jsonify({"success": False, "error": f"Photo exceeds max size of {Settings.MAX_UPLOAD_MB} MB."}), 413
 
     def current_user() -> tuple[str | None, str | None]:
         return session.get("username"), session.get("role")
@@ -213,7 +207,7 @@ def create_app() -> Flask:
         @wraps(fn)
         def wrapper(*args, **kwargs):
             if not session.get("username"):
-                return jsonify({"error": "Authentication required."}), 401
+                return jsonify({"error": "Please sign in to continue."}), 401
             return fn(*args, **kwargs)
         return wrapper
 
@@ -223,9 +217,9 @@ def create_app() -> Flask:
             def wrapper(*args, **kwargs):
                 uname, role = current_user()
                 if not uname:
-                    return jsonify({"error": "Authentication required."}), 401
+                    return jsonify({"error": "Please sign in to continue."}), 401
                 if role not in roles:
-                    return jsonify({"error": f"Forbidden: requires {' or '.join(roles)} access."}), 403
+                    return jsonify({"error": "You do not have permission for this action."}), 403
                 return fn(*args, **kwargs)
             return wrapper
         return decorator
@@ -234,19 +228,24 @@ def create_app() -> Flask:
     def index():
         return send_from_directory(str(Settings.FRONTEND_DIR), "index.html")
 
-    # ---- Public Runtime Config (Eliminates ALL Hardcoded UI Constants!) ----
+    # ---- Public Runtime Configuration ----
     @app.route("/api/config")
     def public_config():
         with get_db() as conn:
             s = get_app_settings(conn)
-        out: dict[str, Any] = {
-            "app_name": s.get("app_name", "ResQFlow"),
-            "region_name": s.get("region_name", "District"),
+            needs_setup = not has_admin_account(conn)
+        return jsonify({
+            "app_name": s.get("app_name", "Dehradun DEOC"),
+            "region_name": s.get("region_name", "Dehradun District, Uttarakhand"),
+            "office_address": s.get("office_address", ""),
+            "needs_setup": needs_setup,
             "helplines": {
                 "emergency": s.get("helpline_emergency", "112"),
                 "deoc": s.get("helpline_deoc", "1077"),
+                "deoc_landline": s.get("helpline_deoc_landline", ""),
                 "ambulance": s.get("helpline_ambulance", "108"),
                 "fire": s.get("helpline_fire", "101"),
+                "usdma": s.get("helpline_usdma", ""),
             },
             "sla_rules": {
                 "critical_min": get_setting_int(s, "sla_critical_min", 15),
@@ -257,35 +256,48 @@ def create_app() -> Flask:
                 "max_upload_mb": Settings.MAX_UPLOAD_MB,
                 "max_files": get_setting_int(s, "max_evidence_per_report", 3),
                 "require_photo_proof": get_setting_bool(s, "require_photo_proof", False),
-                "allowed_types": ["image/jpeg", "image/png", "image/webp"],
             },
-            "min_citizen_password_len": Settings.MIN_CITIZEN_PASSWORD_LEN,
+            "min_password_len": Settings.MIN_PASSWORD_LEN,
             "default_map_zoom": get_setting_int(s, "default_map_zoom", 12),
-            "show_demo_hints": Settings.SHOW_DEMO_HINTS,
-        }
-        if Settings.SHOW_DEMO_HINTS:
-            out["demo_hints"] = {
-                "user": "Citizen demo accounts seeded via seed.py (set SHOW_DEMO_HINTS=false in production).",
-                "volunteer": "Responder demo accounts seeded via seed.py (v101–v120).",
-                "admin": f"Admin account username: {Settings.BOOTSTRAP_ADMIN_USER}",
-            }
-        return jsonify(out)
+        })
 
     @app.route("/api/health")
     def health():
         with get_db() as conn:
-            tables = list_tables_metadata(conn)
-            graph = load_graph_from_db(conn)
-        return jsonify({
-            "ok": True,
-            "version": "4.0",
-            "db_engine": "SQLite 3 (WAL + FK)",
-            "tables": len(tables),
-            "nodes": len(graph.get_all_nodes()),
-            "edges": len(graph.get_unique_edges()),
-        })
+            return jsonify({"ok": True, "needs_setup": not has_admin_account(conn)})
 
-    # ---- Auth & Session ----
+    # ---- One-Time Initial Administrator Setup (permanently locks after first admin!) ----
+    @app.route("/api/setup", methods=["POST"])
+    def initial_setup():
+        d = request.get_json(silent=True) or {}
+        u = str(d.get("username", "")).strip()
+        full_name = str(d.get("full_name", "")).strip()[:80]
+        phone = str(d.get("phone", "")).strip()[:20]
+        p = str(d.get("password", ""))
+        confirm = str(d.get("confirm_password", p))
+        if not re.match(r"^[A-Za-z0-9_.-]{3,32}$", u):
+            return jsonify({"success": False, "message": "Username must be 3–32 letters, numbers, dots, underscores, or hyphens."}), 400
+        if len(full_name) < 2:
+            return jsonify({"success": False, "message": "Enter the officer's full name."}), 400
+        if len(p) < Settings.MIN_PASSWORD_LEN:
+            return jsonify({"success": False, "message": f"Password must be at least {Settings.MIN_PASSWORD_LEN} characters."}), 400
+        if p != confirm:
+            return jsonify({"success": False, "message": "Passwords do not match."}), 400
+        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        with get_db(commit=True) as conn:
+            if has_admin_account(conn):
+                return jsonify({"success": False, "message": "System is already initialized. Please sign in."}), 403
+            conn.execute(
+                "INSERT INTO users (username, password_hash, role, full_name, phone, created_at, last_login_at) VALUES (?, ?, 'admin', ?, ?, ?, ?)",
+                (u, generate_password_hash(p), full_name, phone, now, now),
+            )
+            log_audit(conn, u, "admin", "System Initialized", u, "Created primary administrator account", _client_ip())
+        session.clear()
+        session["username"] = u
+        session["role"] = "admin"
+        return jsonify({"success": True, "username": u, "role": "admin", "full_name": full_name}), 201
+
+    # ---- Authentication ----
     @app.route("/api/me")
     def me():
         uname, role = current_user()
@@ -308,32 +320,32 @@ def create_app() -> Flask:
         p = str(d.get("password", ""))
         expected_role = str(d.get("expected_role", "")).strip().lower()
         if not u or not p:
-            return jsonify({"success": False, "message": "Username and password are required."}), 400
+            return jsonify({"success": False, "message": "Enter both username and password."}), 400
 
         rate_key = f"{_client_ip()}::{u.lower()}"
         wait_s = _check_rate_limit(rate_key)
         if wait_s > 0:
-            return jsonify({"success": False, "message": f"Too many failed attempts. Try again in {wait_s}s."}), 429
+            return jsonify({"success": False, "message": f"Too many failed attempts. Wait {wait_s} seconds and try again."}), 429
 
         with get_db(commit=True) as conn:
             row = conn.execute("SELECT username, password_hash, role, full_name FROM users WHERE username = ?", (u,)).fetchone()
             if not row or not check_password_hash(row["password_hash"], p):
                 _record_login_failure(rate_key)
-                log_audit(conn, u or "unknown", "anonymous", "LOGIN_FAILED", u, "Invalid credentials", _client_ip())
-                return jsonify({"success": False, "message": "Invalid username or password. Click Show to verify your password."}), 401
+                log_audit(conn, u or "unknown", "anonymous", "Sign-in Failed", u, "Incorrect username or password", _client_ip())
+                return jsonify({"success": False, "message": "Incorrect username or password."}), 401
 
             actual_role = row["role"]
-            role_labels = {"user": "Citizen", "volunteer": "Responder", "admin": "Admin / EOC"}
+            role_labels = {"user": "Citizen", "volunteer": "Field Unit", "admin": "Operations Officer"}
             if expected_role in role_labels and actual_role != expected_role:
                 return jsonify({
                     "success": False,
-                    "message": f"Account '{u}' is registered as {role_labels[actual_role]}. Switch to the {role_labels[actual_role]} tab to sign in.",
+                    "message": f"This account belongs to {role_labels[actual_role]}. Please select the {role_labels[actual_role]} tab.",
                 }), 403
 
             _clear_login_failures(rate_key)
             now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
             conn.execute("UPDATE users SET last_login_at = ? WHERE username = ?", (now, row["username"]))
-            log_audit(conn, row["username"], actual_role, "LOGIN_SUCCESS", row["username"], f"Signed in as {actual_role}", _client_ip())
+            log_audit(conn, row["username"], actual_role, "Signed In", row["username"], f"Role: {role_labels[actual_role]}", _client_ip())
 
         session.clear()
         session["username"] = row["username"]
@@ -348,40 +360,42 @@ def create_app() -> Flask:
         full_name = str(d.get("full_name", "")).strip()[:80]
         phone = str(d.get("phone", "")).strip()[:20]
         if not re.match(r"^[A-Za-z0-9_.-]{3,32}$", u):
-            return jsonify({"success": False, "message": "Username must be 3–32 safe characters."}), 400
-        if len(p) < Settings.MIN_CITIZEN_PASSWORD_LEN:
-            return jsonify({"success": False, "message": f"Password must be at least {Settings.MIN_CITIZEN_PASSWORD_LEN} characters."}), 400
+            return jsonify({"success": False, "message": "Username must be 3–32 letters, numbers, dots, underscores, or hyphens."}), 400
+        if len(full_name) < 2:
+            return jsonify({"success": False, "message": "Enter your full name."}), 400
+        if len(p) < Settings.MIN_PASSWORD_LEN:
+            return jsonify({"success": False, "message": f"Password must be at least {Settings.MIN_PASSWORD_LEN} characters."}), 400
         if phone and not re.match(r"^[0-9+\-\s]{7,20}$", phone):
             return jsonify({"success": False, "message": "Enter a valid phone number or leave blank."}), 400
         now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         with get_db(commit=True) as conn:
             if conn.execute("SELECT 1 FROM users WHERE username = ?", (u,)).fetchone():
-                return jsonify({"success": False, "message": "Username is already registered."}), 409
+                return jsonify({"success": False, "message": "That username is already registered."}), 409
             conn.execute(
                 "INSERT INTO users (username, password_hash, role, full_name, phone, created_at, last_login_at) VALUES (?, ?, 'user', ?, ?, ?, ?)",
-                (u, generate_password_hash(p), full_name or u, phone, now, now),
+                (u, generate_password_hash(p), full_name, phone, now, now),
             )
-            log_audit(conn, u, "user", "REGISTER_CITIZEN", u, "New citizen account created", _client_ip())
+            log_audit(conn, u, "user", "Citizen Registered", u, full_name, _client_ip())
         session.clear()
         session["username"] = u
         session["role"] = "user"
-        return jsonify({"success": True, "username": u, "role": "user", "full_name": full_name or u}), 201
+        return jsonify({"success": True, "username": u, "role": "user", "full_name": full_name}), 201
 
     @app.route("/api/logout", methods=["POST"])
     def logout():
         uname, role = current_user()
         if uname:
             with get_db(commit=True) as conn:
-                log_audit(conn, uname, role or "user", "LOGOUT", uname, "Session ended", _client_ip())
+                log_audit(conn, uname, role or "user", "Signed Out", uname, "", _client_ip())
         session.clear()
         return jsonify({"success": True})
 
-    # ---- Shared DB-Driven Metadata (No DAA/Admin Leaks) ----
+    # ---- Shared Portal Metadata ----
     @app.route("/api/portal-meta")
     @login_required
     def portal_meta():
         with get_db() as conn:
-            locs = [r["name"] for r in get_locations(conn)]
+            locs = get_locations(conn)
             cats = list(get_disaster_categories(conn).keys())
             supplies = list(get_supply_catalog(conn).keys())
             alerts = [
@@ -389,21 +403,27 @@ def create_app() -> Flask:
                 for r in conn.execute("SELECT * FROM public_alerts WHERE is_active = 1 ORDER BY CASE severity WHEN 'Critical' THEN 0 WHEN 'Warning' THEN 1 ELSE 2 END, id DESC").fetchall()
             ]
             blocked = get_blocked_edge_details(conn)
-        return jsonify({"locations": locs, "disaster_types": cats, "supply_names": supplies, "alerts": alerts, "blocked_roads": blocked})
+        return jsonify({
+            "locations": [l["name"] for l in locs],
+            "location_details": locs,
+            "disaster_types": cats,
+            "supply_names": supplies,
+            "alerts": alerts,
+            "blocked_roads": blocked,
+        })
 
     @app.route("/api/shelters")
     @login_required
     def list_shelters():
         origin = request.args.get("origin", "").strip()
         with get_db() as conn:
-            s = get_app_settings(conn)
-            speed = get_setting_float(s, "emergency_speed_kmh", 35.0)
+            speed = get_setting_float(get_app_settings(conn), "emergency_speed_kmh", 35.0)
             graph = load_graph_from_db(conn)
-            shelters = [serialize_shelter(r) for r in conn.execute("SELECT * FROM shelters ORDER BY kind, name").fetchall()]
+            facilities = [serialize_shelter(r) for r in conn.execute("SELECT * FROM shelters ORDER BY kind, name").fetchall()]
             blocked = get_blocked_edges(conn)
         if origin:
-            shelters = _rank_shelters_from(graph, origin, shelters, blocked, speed)
-        return jsonify(shelters)
+            facilities = _rank_facilities_from(graph, origin, facilities, blocked, speed)
+        return jsonify(facilities)
 
     @app.route("/api/alerts")
     @login_required
@@ -411,13 +431,11 @@ def create_app() -> Flask:
         _, role = current_user()
         include_all = role == "admin" and request.args.get("all") == "1"
         with get_db() as conn:
-            if include_all:
-                rows = conn.execute("SELECT * FROM public_alerts ORDER BY is_active DESC, id DESC").fetchall()
-            else:
-                rows = conn.execute("SELECT * FROM public_alerts WHERE is_active = 1 ORDER BY CASE severity WHEN 'Critical' THEN 0 WHEN 'Warning' THEN 1 ELSE 2 END, id DESC").fetchall()
+            sql = "SELECT * FROM public_alerts ORDER BY is_active DESC, id DESC" if include_all else "SELECT * FROM public_alerts WHERE is_active = 1 ORDER BY CASE severity WHEN 'Critical' THEN 0 WHEN 'Warning' THEN 1 ELSE 2 END, id DESC"
+            rows = conn.execute(sql).fetchall()
         return jsonify([serialize_alert(r) for r in rows])
 
-    # ---- Incidents (Strictly Role-Scoped + Photo Proof!) ----
+    # ---- Incidents (Strictly Role-Scoped + Photo Proof) ----
     def _ordered_disasters(conn, *, role: str, uname: str) -> list[dict[str, Any]]:
         if role == "user":
             rows = conn.execute("SELECT * FROM disasters WHERE reported_by = ?", (uname,)).fetchall()
@@ -467,9 +485,9 @@ def create_app() -> Flask:
             vn = max(1, min(20, int(data.get("volunteers_needed", 1))))
             people = max(0, min(50000, int(data.get("people_affected", 1))))
         except (TypeError, ValueError):
-            return jsonify({"success": False, "error": "Severity, people affected, and responders must be whole numbers."}), 400
+            return jsonify({"success": False, "error": "Severity, affected persons, and units required must be whole numbers."}), 400
         if len(desc) < 5:
-            return jsonify({"success": False, "error": "Describe the situation clearly (at least 5 characters)."}), 400
+            return jsonify({"success": False, "error": "Provide a clear description of the emergency (at least 5 characters)."}), 400
 
         uname, role = current_user()
         now_dt = datetime.now()
@@ -480,12 +498,11 @@ def create_app() -> Flask:
             locs = {r["name"] for r in get_locations(conn)}
             cats = get_disaster_categories(conn)
             if loc not in locs:
-                return jsonify({"success": False, "error": "Select a valid sector from the database."}), 400
+                return jsonify({"success": False, "error": "Select a valid Dehradun area."}), 400
             if dtype not in cats:
-                return jsonify({"success": False, "error": "Select an active emergency category."}), 400
-
+                return jsonify({"success": False, "error": "Select a valid emergency category."}), 400
             if role == "user" and get_setting_bool(settings, "require_photo_proof", False) and not valid_files:
-                return jsonify({"success": False, "error": "At least one genuine scene photo proof (JPEG/PNG/WEBP) is required by policy."}), 400
+                return jsonify({"success": False, "error": "Please attach at least one scene photo (JPEG, PNG, or WEBP)."}), 400
 
             sla = compute_sla_minutes(settings, sev, raw_emg, cats[dtype]["default_sla_min"])
             cur = conn.execute(
@@ -496,36 +513,25 @@ def create_app() -> Flask:
                     sla_minutes, created_at, created_epoch
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'Pending', ?, ?, ?)
                 """,
-                (
-                    dtype, sev, 1 if raw_emg else 0, people, vn,
-                    str(data.get("supplies_needed", "")).strip()[:300],
-                    desc, uname, loc, sla, now_str, now_dt.timestamp(),
-                ),
+                (dtype, sev, 1 if raw_emg else 0, people, vn, str(data.get("supplies_needed", "")).strip()[:300], desc, uname, loc, sla, now_str, now_dt.timestamp()),
             )
             did = int(cur.lastrowid)
             tcode = make_tracking_code(settings, did, now_dt.year)
             conn.execute("UPDATE disasters SET tracking_code = ? WHERE id = ?", (tcode, did))
 
             max_ev = get_setting_int(settings, "max_evidence_per_report", 3)
-            stored_files: list[str] = []
             try:
-                ev_records, stored_files = _store_uploaded_evidence(
-                    conn,
-                    disaster_id=did,
-                    files=valid_files,
-                    uploaded_by=uname or "unknown",
-                    uploader_role=role or "user",
-                    evidence_kind="report_proof",
-                    caption=str(data.get("evidence_caption", "Citizen report proof"))[:200],
-                    max_count=max_ev,
+                ev_records, _ = _store_uploaded_evidence(
+                    conn, disaster_id=did, files=valid_files, uploaded_by=uname or "", uploader_role=role or "user",
+                    evidence_kind="report_proof", caption=str(data.get("evidence_caption", "Report photo"))[:200], max_count=max_ev,
                 )
             except ValueError as exc:
                 conn.rollback()
                 return jsonify({"success": False, "error": str(exc)}), 400
 
-            proof_note = f"{len(ev_records)} photo proof(s) attached (SHA-256 verified)." if ev_records else "No photo proof attached — awaiting EOC verification."
-            add_timeline(conn, did, "Pending", uname or "unknown", role or "user", f"Logged {tcode} (SLA {sla} min). {proof_note}")
-            log_audit(conn, uname or "unknown", role or "user", "REPORT_INCIDENT", tcode, f"{dtype} @ {loc} | Sev {sev} | Photos={len(ev_records)}", _client_ip())
+            note = f"Report registered ({len(ev_records)} photo(s) attached)." if ev_records else "Report registered without photo attachment."
+            add_timeline(conn, did, "Pending", uname or "", role or "user", note)
+            log_audit(conn, uname or "", role or "user", "Incident Reported", tcode, f"{dtype} at {loc} (Priority {sev}/10, Photos: {len(ev_records)})", _client_ip())
 
         return jsonify({
             "success": True,
@@ -533,10 +539,9 @@ def create_app() -> Flask:
             "tracking_code": tcode,
             "sla_minutes": sla,
             "evidence_count": len(ev_records),
-            "message": f"Report filed: {tcode} (SLA {sla} min, {len(ev_records)} photo proof(s) attached).",
+            "message": f"Emergency report filed. Case Reference: {tcode} (Target response: {sla} min).",
         }), 201
 
-    # ---- Secure Photo Proof Upload & RBAC-Gated Streaming ----
     @app.route("/api/incidents/<int:did>/evidence", methods=["POST"])
     @login_required
     def upload_incident_evidence(did: int):
@@ -549,29 +554,21 @@ def create_app() -> Flask:
             if not drow:
                 return jsonify({"success": False, "error": "Incident not found."}), 404
             if role == "user" and drow["reported_by"] != uname:
-                return jsonify({"success": False, "error": "Forbidden."}), 403
+                return jsonify({"success": False, "error": "Permission denied."}), 403
             if role == "volunteer":
                 if not conn.execute("SELECT 1 FROM disaster_assignments WHERE disaster_id = ? AND volunteer_id = ?", (did, uname)).fetchone():
-                    return jsonify({"success": False, "error": "You can only attach proof to your assigned mission."}), 403
+                    return jsonify({"success": False, "error": "You can only upload photos for your assigned mission."}), 403
             kind = "report_proof" if role == "user" else ("scene_proof" if role == "volunteer" else "closure_proof")
-            settings = get_app_settings(conn)
-            max_ev = get_setting_int(settings, "max_evidence_per_report", 3)
+            max_ev = get_setting_int(get_app_settings(conn), "max_evidence_per_report", 3)
             try:
                 ev_records, _ = _store_uploaded_evidence(
-                    conn,
-                    disaster_id=did,
-                    files=files,
-                    uploaded_by=uname or "",
-                    uploader_role=role or "user",
-                    evidence_kind=kind,
-                    caption=str(request.form.get("caption", "")).strip()[:200],
-                    max_count=max_ev,
+                    conn, disaster_id=did, files=files, uploaded_by=uname or "", uploader_role=role or "user",
+                    evidence_kind=kind, caption=str(request.form.get("caption", "")).strip()[:200], max_count=max_ev,
                 )
             except ValueError as exc:
                 return jsonify({"success": False, "error": str(exc)}), 400
-            tcode = drow["tracking_code"] or str(did)
-            log_audit(conn, uname or "", role or "user", "UPLOAD_EVIDENCE", tcode, f"Added {len(ev_records)} {kind} file(s)", _client_ip())
-        return jsonify({"success": True, "evidence": ev_records, "message": f"Uploaded {len(ev_records)} verified photo(s)."}), 201
+            log_audit(conn, uname or "", role or "user", "Photo Uploaded", drow["tracking_code"] or str(did), f"Added {len(ev_records)} photo(s)", _client_ip())
+        return jsonify({"success": True, "evidence": ev_records, "message": f"Uploaded {len(ev_records)} photo(s)."}), 201
 
     @app.route("/api/evidence/<int:eid>")
     @login_required
@@ -579,29 +576,20 @@ def create_app() -> Flask:
         uname, role = current_user()
         with get_db() as conn:
             row = conn.execute(
-                """
-                SELECT e.stored_filename, e.mime_type, e.disaster_id, d.reported_by
-                FROM incident_evidence e
-                JOIN disasters d ON d.id = e.disaster_id
-                WHERE e.id = ?
-                """,
+                "SELECT e.stored_filename, e.mime_type, e.disaster_id, d.reported_by FROM incident_evidence e JOIN disasters d ON d.id = e.disaster_id WHERE e.id = ?",
                 (eid,),
             ).fetchone()
             if not row:
-                return jsonify({"error": "Evidence not found."}), 404
+                return jsonify({"error": "Photo not found."}), 404
             if role == "user" and row["reported_by"] != uname:
-                return jsonify({"error": "Forbidden."}), 403
+                return jsonify({"error": "Permission denied."}), 403
             if role == "volunteer":
-                ok = conn.execute(
-                    "SELECT 1 FROM disaster_assignments WHERE disaster_id = ? AND volunteer_id = ?",
-                    (row["disaster_id"], uname),
-                ).fetchone()
-                if not ok:
-                    return jsonify({"error": "Forbidden."}), 403
+                if not conn.execute("SELECT 1 FROM disaster_assignments WHERE disaster_id = ? AND volunteer_id = ?", (row["disaster_id"], uname)).fetchone():
+                    return jsonify({"error": "Permission denied."}), 403
 
         fpath = safe_resolve_evidence_path(Settings.UPLOAD_DIR, row["stored_filename"])
         if not fpath:
-            return jsonify({"error": "Evidence file unavailable."}), 404
+            return jsonify({"error": "Photo file unavailable."}), 404
         resp = send_file(str(fpath), mimetype=row["mime_type"], as_attachment=False)
         resp.headers["X-Content-Type-Options"] = "nosniff"
         resp.headers["Content-Security-Policy"] = "sandbox"
@@ -614,7 +602,7 @@ def create_app() -> Flask:
         try:
             did = int(d["disaster_id"])
         except (KeyError, TypeError, ValueError):
-            return jsonify({"success": False, "error": "Valid disaster_id required."}), 400
+            return jsonify({"success": False, "error": "Invalid incident reference."}), 400
         uname, role = current_user()
         with get_db(commit=True) as conn:
             row = conn.execute("SELECT tracking_code, reported_by, status FROM disasters WHERE id = ?", (did,)).fetchone()
@@ -623,16 +611,16 @@ def create_app() -> Flask:
             if role != "admin" and row["reported_by"] != uname:
                 return jsonify({"success": False, "error": "You can only cancel your own report."}), 403
             if role != "admin" and row["status"] != "Pending":
-                return jsonify({"success": False, "error": "Cannot cancel after verification or dispatch."}), 409
+                return jsonify({"success": False, "error": "Reports cannot be cancelled after review or dispatch."}), 409
             ev_files = [r[0] for r in conn.execute("SELECT stored_filename FROM incident_evidence WHERE disaster_id = ?", (did,)).fetchall()]
             tcode = row["tracking_code"] or str(did)
             conn.execute("UPDATE volunteers SET is_available = 1, assigned_to = NULL, mission_stage = 'Standby', admin_message = NULL WHERE assigned_to = ?", (did,))
             conn.execute("DELETE FROM disasters WHERE id = ?", (did,))
-            log_audit(conn, uname or "", role or "user", "DELETE_INCIDENT", tcode, f"Removed incident #{did}", _client_ip())
+            log_audit(conn, uname or "", role or "user", "Incident Removed", tcode, "", _client_ip())
         delete_evidence_files(Settings.UPLOAD_DIR, ev_files)
-        return jsonify({"success": True, "message": f"Incident {tcode} removed."})
+        return jsonify({"success": True, "message": f"Case {tcode} removed."})
 
-    # ---- Responder Tactical Console ----
+    # ---- Field Unit Console ----
     @app.route("/api/volunteer-mission")
     @role_required("volunteer", "admin")
     def vol_mission():
@@ -642,9 +630,8 @@ def create_app() -> Flask:
         with get_db() as conn:
             vrow = conn.execute("SELECT * FROM volunteers WHERE id = ?", (vid,)).fetchone()
             if not vrow:
-                return jsonify({"error": "Responder record not found."}), 404
-            settings = get_app_settings(conn)
-            speed = get_setting_float(settings, "emergency_speed_kmh", 35.0)
+                return jsonify({"error": "Unit profile not found."}), 404
+            speed = get_setting_float(get_app_settings(conn), "emergency_speed_kmh", 35.0)
             graph = load_graph_from_db(conn)
             blocked = get_blocked_edges(conn)
             out = serialize_volunteer(vrow)
@@ -656,19 +643,13 @@ def create_app() -> Flask:
                     dd = serialize_disaster(drow, conn, include_internal=True)
                     out["disaster_details"] = dd
                     out["team_members"] = [x for x in dd.get("assigned_volunteers", []) if x != vid]
-                    out["recommended_route"] = find_shortest_path(graph, vrow["location"], dd["location"], blocked_edges=blocked, algorithm="dijkstra", speed_kmh=speed)
-                    shelters = [serialize_shelter(r) for r in conn.execute("SELECT * FROM shelters WHERE status = 'Open'").fetchall()]
-                    out["nearest_shelters"] = _rank_shelters_from(graph, dd["location"], shelters, blocked, speed)[:3]
+                    out["recommended_route"] = find_shortest_path(graph, vrow["location"], dd["location"], blocked_edges=blocked, speed_kmh=speed)
+                    facilities = [serialize_shelter(r) for r in conn.execute("SELECT * FROM shelters WHERE status = 'Open'").fetchall()]
+                    out["nearest_shelters"] = _rank_facilities_from(graph, dd["location"], facilities, blocked, speed)[:3]
                 else:
-                    out["disaster_details"] = None
-                    out["team_members"] = []
-                    out["recommended_route"] = None
-                    out["nearest_shelters"] = []
+                    out.update({"disaster_details": None, "team_members": [], "recommended_route": None, "nearest_shelters": []})
             else:
-                out["disaster_details"] = None
-                out["team_members"] = []
-                out["recommended_route"] = None
-                out["nearest_shelters"] = []
+                out.update({"disaster_details": None, "team_members": [], "recommended_route": None, "nearest_shelters": []})
         return jsonify(out)
 
     @app.route("/api/volunteer-stage", methods=["POST"])
@@ -677,7 +658,7 @@ def create_app() -> Flask:
         d = request.get_json(silent=True) or {}
         stage = str(d.get("stage", "")).strip()
         if stage not in ("EnRoute", "OnScene", "Stabilized"):
-            return jsonify({"success": False, "error": "Invalid mission stage."}), 400
+            return jsonify({"success": False, "error": "Invalid mission status."}), 400
         uname, role = current_user()
         vid = str(d.get("volunteer_id", "")).strip() if role == "admin" else uname
         with get_db(commit=True) as conn:
@@ -687,12 +668,11 @@ def create_app() -> Flask:
             did = int(vrow["assigned_to"])
             conn.execute("UPDATE volunteers SET mission_stage = ? WHERE id = ?", (stage, vid))
             drow = conn.execute("SELECT tracking_code, status FROM disasters WHERE id = ?", (did,)).fetchone()
-            tcode = drow["tracking_code"] if drow else str(did)
             if stage == "OnScene" and drow and drow["status"] in ("Pending", "Verified", "InProgress"):
                 conn.execute("UPDATE disasters SET status = 'OnScene' WHERE id = ?", (did,))
-            add_timeline(conn, did, stage, vid or "", role or "volunteer", f"{vid} updated field status to {stage}.")
-            log_audit(conn, uname or "", role or "volunteer", "MISSION_STAGE", tcode, f"{vid} -> {stage}", _client_ip())
-        return jsonify({"success": True, "stage": stage, "message": f"Mission status updated to {stage}."})
+            add_timeline(conn, did, stage, vid or "", role or "volunteer", f"{vid} marked status: {stage}.")
+            log_audit(conn, uname or "", role or "volunteer", "Mission Status Updated", drow["tracking_code"] if drow else str(did), f"{vid} -> {stage}", _client_ip())
+        return jsonify({"success": True, "stage": stage, "message": f"Status updated to {stage}."})
 
     @app.route("/api/volunteer-location", methods=["POST"])
     @role_required("volunteer", "admin")
@@ -705,15 +685,11 @@ def create_app() -> Flask:
         with get_db(commit=True) as conn:
             row = conn.execute("SELECT lat, lon FROM locations WHERE name = ?", (loc,)).fetchone()
             if not row:
-                return jsonify({"success": False, "error": "Select a valid sector."}), 400
-            cur = conn.execute(
-                "UPDATE volunteers SET location = ?, gps_lat = ?, gps_lon = ?, gps_updated_at = ? WHERE id = ?",
-                (loc, row["lat"], row["lon"], now, vid),
-            )
-            if cur.rowcount == 0:
-                return jsonify({"success": False, "error": "Responder not found."}), 404
-            log_audit(conn, uname or "", role or "volunteer", "RESPONDER_CHECKIN", vid or "", f"Sector updated to {loc}", _client_ip())
-        return jsonify({"success": True, "location": loc, "message": f"Check-in updated to {loc}."})
+                return jsonify({"success": False, "error": "Select a valid area."}), 400
+            if conn.execute("UPDATE volunteers SET location = ?, gps_lat = ?, gps_lon = ?, gps_updated_at = ? WHERE id = ?", (loc, row["lat"], row["lon"], now, vid)).rowcount == 0:
+                return jsonify({"success": False, "error": "Unit not found."}), 404
+            log_audit(conn, uname or "", role or "volunteer", "Location Updated", vid or "", f"Checked in at {loc}", _client_ip())
+        return jsonify({"success": True, "location": loc, "message": f"Current area updated to {loc}."})
 
     @app.route("/api/volunteer-update", methods=["POST"])
     @role_required("volunteer", "admin")
@@ -722,13 +698,13 @@ def create_app() -> Flask:
         try:
             did = int(d["disaster_id"])
         except (KeyError, TypeError, ValueError):
-            return jsonify({"success": False, "error": "Valid disaster_id required."}), 400
+            return jsonify({"success": False, "error": "Invalid incident reference."}), 400
         desc = str(d.get("description", "")).strip()[:500]
         prio = str(d.get("priority", "Normal"))
         if prio not in ("Normal", "Crisis", "Casualty"):
             prio = "Normal"
         if not desc:
-            return jsonify({"success": False, "error": "SitRep notes are required."}), 400
+            return jsonify({"success": False, "error": "Enter field report details."}), 400
         uname, role = current_user()
         now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         with get_db(commit=True) as conn:
@@ -737,15 +713,12 @@ def create_app() -> Flask:
                 return jsonify({"success": False, "error": "Incident not found."}), 404
             if role == "volunteer":
                 if not conn.execute("SELECT 1 FROM disaster_assignments WHERE disaster_id = ? AND volunteer_id = ?", (did, uname)).fetchone():
-                    return jsonify({"success": False, "error": "You can only post SitReps for your assigned mission."}), 403
-            conn.execute(
-                "INSERT INTO volunteer_updates (disaster_id, volunteer_id, priority, description, created_at) VALUES (?, ?, ?, ?, ?)",
-                (did, uname, prio, desc, now),
-            )
-            log_audit(conn, uname or "", role or "volunteer", "FIELD_SITREP", drow["tracking_code"] or str(did), f"[{prio}] {desc[:120]}", _client_ip())
-        return jsonify({"success": True, "message": "Field SitRep saved."})
+                    return jsonify({"success": False, "error": "Permission denied."}), 403
+            conn.execute("INSERT INTO volunteer_updates (disaster_id, volunteer_id, priority, description, created_at) VALUES (?, ?, ?, ?, ?)", (did, uname, prio, desc, now))
+            log_audit(conn, uname or "", role or "volunteer", "Field Update Logged", drow["tracking_code"] or str(did), f"[{prio}] {desc[:120]}", _client_ip())
+        return jsonify({"success": True, "message": "Field update recorded."})
 
-    # ---- EOC Admin Console ----
+    # ---- Operations Officer (Admin) Console ----
     @app.route("/api/map-data")
     @role_required("admin")
     def map_data():
@@ -755,29 +728,28 @@ def create_app() -> Flask:
             settings = get_app_settings(conn)
             cats = list(get_disaster_categories(conn).keys())
             skills = list(get_skill_groups(conn).keys())
-            dis_rows = conn.execute("SELECT * FROM disasters WHERE status NOT IN ('Resolved', 'Rejected')").fetchall()
-            vol_rows = conn.execute("SELECT * FROM volunteers ORDER BY id").fetchall()
-            sh_rows = conn.execute("SELECT * FROM shelters ORDER BY kind, name").fetchall()
             disasters = []
-            for r in dis_rows:
+            for r in conn.execute("SELECT * FROM disasters WHERE status NOT IN ('Resolved', 'Rejected')").fetchall():
                 item = serialize_disaster(r, conn, include_internal=True)
                 c = graph.get_coordinates(item["location"])
                 if c:
                     item["lat"], item["lon"] = c["lat"], c["lon"]
                     disasters.append(item)
             volunteers = []
-            for r in vol_rows:
+            for r in conn.execute("SELECT * FROM volunteers ORDER BY id").fetchall():
                 item = serialize_volunteer(r)
                 c = graph.get_coordinates(item["location"])
                 if c:
                     item["lat"], item["lon"] = c["lat"], c["lon"]
                     volunteers.append(item)
             shelters = []
-            for r in sh_rows:
+            for r in conn.execute("SELECT * FROM shelters ORDER BY kind, name").fetchall():
                 item = serialize_shelter(r)
-                c = graph.get_coordinates(item["location"])
-                if c:
-                    item["lat"], item["lon"] = c["lat"], c["lon"]
+                if item["lat"] is None or item["lon"] is None:
+                    c = graph.get_coordinates(item["location"])
+                    if c:
+                        item["lat"], item["lon"] = c["lat"], c["lon"]
+                if item["lat"] is not None:
                     shelters.append(item)
         return jsonify({
             "locations": graph.get_all_nodes(),
@@ -799,7 +771,7 @@ def create_app() -> Flask:
             graph = load_graph_from_db(conn)
             dis_all = [serialize_disaster(r, conn, include_internal=True) for r in conn.execute("SELECT * FROM disasters").fetchall()]
             vols = conn.execute("SELECT is_available FROM volunteers").fetchall()
-            sh_rows = [serialize_shelter(r) for r in conn.execute("SELECT * FROM shelters").fetchall()]
+            sh_rows = [serialize_shelter(r) for r in conn.execute("SELECT * FROM shelters ORDER BY kind, name").fetchall()]
             active_alerts = conn.execute("SELECT COUNT(*) FROM public_alerts WHERE is_active = 1").fetchone()[0]
             blocked_n = conn.execute("SELECT COUNT(*) FROM blocked_roads").fetchone()[0]
             blocked = get_blocked_edges(conn)
@@ -818,20 +790,20 @@ def create_app() -> Flask:
         return jsonify({
             "kpis": {
                 "active_incidents": len(active),
-                "unverified_no_proof": sum(1 for x in active if x["status"] == "Pending" and not x["has_photo_proof"]),
-                "sla_breached": sum(1 for x in active if x["sla_breached"]),
-                "responders_available": sum(1 for v in vols if v["is_available"]),
-                "responders_total": len(vols),
-                "shelter_available_beds": max(0, total_cap - total_occ),
-                "shelter_total_beds": total_cap,
+                "pending_review": sum(1 for x in active if x["status"] == "Pending"),
+                "overdue_sla": sum(1 for x in active if x["sla_breached"]),
+                "photo_proofs": int(ev_count),
+                "units_ready": sum(1 for v in vols if v["is_available"]),
+                "units_total": len(vols),
+                "beds_available": max(0, total_cap - total_occ),
+                "beds_total": total_cap,
+                "roads_closed": int(blocked_n),
                 "active_alerts": int(active_alerts),
-                "blocked_roads": int(blocked_n),
-                "critical_bridges": len(graph.find_critical_roads(blocked)),
-                "photo_proofs_stored": int(ev_count),
+                "single_access_roads": len(graph.find_critical_roads(blocked)),
             },
             "by_type": dict(sorted(by_type.items())),
             "by_status": dict(sorted(by_status.items())),
-            "shelters_summary": [{"name": s["name"], "occupied": s["occupied"], "capacity": s["capacity"], "occupancy_pct": s["occupancy_pct"]} for s in sh_rows],
+            "facilities_summary": [{"name": s["name"], "occupied": s["occupied"], "capacity": s["capacity"], "occupancy_pct": s["occupancy_pct"]} for s in sh_rows],
             "recent_audit": recent_audit,
         })
 
@@ -848,50 +820,42 @@ def create_app() -> Flask:
         try:
             did = int(d["disaster_id"])
         except (KeyError, TypeError, ValueError):
-            return jsonify({"success": False, "error": "Valid disaster_id required."}), 400
+            return jsonify({"success": False, "error": "Invalid incident reference."}), 400
         uname, _ = current_user()
         with get_db(commit=True) as conn:
             row = conn.execute("SELECT tracking_code, status FROM disasters WHERE id = ?", (did,)).fetchone()
-            if not row:
-                return jsonify({"success": False, "error": "Incident not found."}), 404
-            if row["status"] != "Pending":
-                return jsonify({"success": False, "error": f"Incident is already {row['status']}."}), 409
+            if not row or row["status"] != "Pending":
+                return jsonify({"success": False, "error": "Incident is not awaiting verification."}), 409
             tcode = row["tracking_code"] or str(did)
             conn.execute("UPDATE disasters SET status = 'Verified', verified_by = ? WHERE id = ?", (uname, did))
-            add_timeline(conn, did, "Verified", uname or "admin", "admin", "Verified as genuine by EOC Duty Officer.")
-            log_audit(conn, uname or "admin", "admin", "VERIFY_INCIDENT", tcode, "Pending -> Verified", _client_ip())
-        return jsonify({"success": True, "message": f"Incident {tcode} verified for dispatch."})
+            add_timeline(conn, did, "Verified", uname or "", "admin", "Verified by operations officer.")
+            log_audit(conn, uname or "", "admin", "Incident Verified", tcode, "Approved for dispatch", _client_ip())
+        return jsonify({"success": True, "message": f"Case {tcode} verified."})
 
     @app.route("/api/reject", methods=["POST"])
     @role_required("admin")
     def reject_incident():
-        """Anti-hoax workflow: reject fake/duplicate reports with mandatory reason and release assigned units."""
         d = request.get_json(silent=True) or {}
         try:
             did = int(d["disaster_id"])
         except (KeyError, TypeError, ValueError):
-            return jsonify({"success": False, "error": "Valid disaster_id required."}), 400
+            return jsonify({"success": False, "error": "Invalid incident reference."}), 400
         reason = str(d.get("reason", "")).strip()[:300]
         if len(reason) < 4:
-            return jsonify({"success": False, "error": "Provide a clear rejection reason (e.g., Duplicate report / No photo proof / False alarm)."}), 400
+            return jsonify({"success": False, "error": "Enter a brief reason for dismissing this report."}), 400
         uname, _ = current_user()
         now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         with get_db(commit=True) as conn:
             row = conn.execute("SELECT tracking_code, status FROM disasters WHERE id = ?", (did,)).fetchone()
-            if not row:
-                return jsonify({"success": False, "error": "Incident not found."}), 404
-            if row["status"] in ("Resolved", "Rejected"):
-                return jsonify({"success": False, "error": f"Incident is already {row['status']}."}), 409
+            if not row or row["status"] in ("Resolved", "Rejected"):
+                return jsonify({"success": False, "error": "Incident is already closed."}), 409
             tcode = row["tracking_code"] or str(did)
-            conn.execute(
-                "UPDATE disasters SET status = 'Rejected', verified_by = ?, rejection_reason = ?, resolved_at = ? WHERE id = ?",
-                (uname, reason, now, did),
-            )
+            conn.execute("UPDATE disasters SET status = 'Rejected', verified_by = ?, rejection_reason = ?, resolved_at = ? WHERE id = ?", (uname, reason, now, did))
             conn.execute("UPDATE volunteers SET is_available = 1, assigned_to = NULL, mission_stage = 'Standby', admin_message = NULL WHERE assigned_to = ?", (did,))
             conn.execute("DELETE FROM disaster_assignments WHERE disaster_id = ?", (did,))
-            add_timeline(conn, did, "Rejected", uname or "admin", "admin", f"Rejected: {reason}")
-            log_audit(conn, uname or "admin", "admin", "REJECT_INCIDENT", tcode, reason, _client_ip())
-        return jsonify({"success": True, "message": f"Incident {tcode} marked Rejected."})
+            add_timeline(conn, did, "Rejected", uname or "", "admin", f"Dismissed: {reason}")
+            log_audit(conn, uname or "", "admin", "Incident Dismissed", tcode, reason, _client_ip())
+        return jsonify({"success": True, "message": f"Case {tcode} dismissed."})
 
     @app.route("/api/assign", methods=["POST"])
     @role_required("admin")
@@ -901,89 +865,82 @@ def create_app() -> Flask:
             did = int(d["disaster_id"])
             vid = str(d["volunteer_id"]).strip()
         except (KeyError, TypeError, ValueError):
-            return jsonify({"success": False, "error": "disaster_id and volunteer_id required."}), 400
-        msg = str(d.get("deployment_message", "Proceed via safe corridor.")).strip()[:300]
+            return jsonify({"success": False, "error": "Select an incident and response unit."}), 400
+        msg = str(d.get("deployment_message", "Proceed along the recommended open route.")).strip()[:300]
         uname, _ = current_user()
         with get_db(commit=True) as conn:
             dis = conn.execute("SELECT tracking_code, status, volunteers_needed FROM disasters WHERE id = ?", (did,)).fetchone()
             vol = conn.execute("SELECT is_available FROM volunteers WHERE id = ?", (vid,)).fetchone()
             if not dis or not vol:
-                return jsonify({"success": False, "error": "Incident or responder not found."}), 404
+                return jsonify({"success": False, "error": "Incident or unit not found."}), 404
             if dis["status"] in ("Resolved", "Rejected"):
-                return jsonify({"success": False, "error": f"Cannot assign to a {dis['status']} incident."}), 409
+                return jsonify({"success": False, "error": "Cannot assign units to a closed case."}), 409
             if not vol["is_available"]:
-                return jsonify({"success": False, "error": f"{vid} is already deployed."}), 409
-            assigned_n = conn.execute("SELECT COUNT(*) FROM disaster_assignments WHERE disaster_id = ?", (did,)).fetchone()[0]
-            if assigned_n >= dis["volunteers_needed"]:
-                return jsonify({"success": False, "error": "All responder slots are filled."}), 409
+                return jsonify({"success": False, "error": f"{vid} is currently deployed."}), 409
+            if conn.execute("SELECT COUNT(*) FROM disaster_assignments WHERE disaster_id = ?", (did,)).fetchone()[0] >= dis["volunteers_needed"]:
+                return jsonify({"success": False, "error": "All requested unit slots are already filled."}), 409
             now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
             tcode = dis["tracking_code"] or str(did)
             conn.execute("INSERT INTO disaster_assignments (disaster_id, volunteer_id, assigned_at) VALUES (?, ?, ?)", (did, vid, now))
             conn.execute("UPDATE volunteers SET is_available = 0, assigned_to = ?, mission_stage = 'EnRoute', admin_message = ? WHERE id = ?", (did, msg, vid))
             conn.execute("UPDATE disasters SET status = CASE WHEN status = 'OnScene' THEN 'OnScene' ELSE 'InProgress' END, verified_by = COALESCE(verified_by, ?) WHERE id = ?", (uname, did))
-            add_timeline(conn, did, "InProgress", uname or "admin", "admin", f"Dispatched responder {vid}.")
-            log_audit(conn, uname or "admin", "admin", "ASSIGN_RESPONDER", tcode, f"Manual assign {vid}", _client_ip())
+            add_timeline(conn, did, "InProgress", uname or "", "admin", f"Dispatched unit {vid}.")
+            log_audit(conn, uname or "", "admin", "Unit Dispatched", tcode, f"Assigned {vid}", _client_ip())
         return jsonify({"success": True, "message": f"Dispatched {vid} to {tcode}."})
 
     @app.route("/api/auto-assign", methods=["POST"])
     @role_required("admin")
-    def smart_auto_assign():
+    def auto_assign_nearest():
         d = request.get_json(silent=True) or {}
         try:
             did = int(d["disaster_id"])
         except (KeyError, TypeError, ValueError):
-            return jsonify({"success": False, "error": "Valid disaster_id required."}), 400
-        msg = str(d.get("deployment_message", "Smart auto-dispatch (nearest reachable + skill match).")).strip()[:300]
+            return jsonify({"success": False, "error": "Select an active incident."}), 400
+        msg = str(d.get("deployment_message", "Dispatched as nearest qualified unit.")).strip()[:300]
         uname, _ = current_user()
         with get_db(commit=True) as conn:
             dis = conn.execute("SELECT tracking_code, type, location, status, volunteers_needed FROM disasters WHERE id = ?", (did,)).fetchone()
             if not dis or dis["status"] in ("Resolved", "Rejected"):
                 return jsonify({"success": False, "error": "Active incident not found."}), 404
-            assigned_n = conn.execute("SELECT COUNT(*) FROM disaster_assignments WHERE disaster_id = ?", (did,)).fetchone()[0]
-            slots = int(dis["volunteers_needed"]) - int(assigned_n)
+            slots = int(dis["volunteers_needed"]) - conn.execute("SELECT COUNT(*) FROM disaster_assignments WHERE disaster_id = ?", (did,)).fetchone()[0]
             if slots <= 0:
-                return jsonify({"success": False, "error": "All slots are filled."}), 409
+                return jsonify({"success": False, "error": "All requested unit slots are already filled."}), 409
             settings = get_app_settings(conn)
             speed = get_setting_float(settings, "emergency_speed_kmh", 35.0)
             boost_km = get_setting_float(settings, "skill_match_boost_km", 3.0)
-            cats = get_disaster_categories(conn, active_only=False)
-            preferred = cats.get(dis["type"], {}).get("preferred_skills", set())
+            preferred = get_disaster_categories(conn, active_only=False).get(dis["type"], {}).get("preferred_skills", set())
             graph = load_graph_from_db(conn)
             blocked = get_blocked_edges(conn)
-            avail_rows = conn.execute("SELECT id, skill_group, location FROM volunteers WHERE is_available = 1").fetchall()
-            vol_locs = {r["id"]: r["location"] for r in avail_rows}
-            vol_groups = {r["id"]: r["skill_group"] for r in avail_rows}
-            ranked = rank_volunteers_by_distance(graph, dis["location"], vol_locs, blocked_edges=blocked, speed_kmh=speed)
+            avail = conn.execute("SELECT id, skill_group, location FROM volunteers WHERE is_available = 1").fetchall()
+            if not avail:
+                return jsonify({"success": False, "error": "No field response units are currently registered or available. Add units under Units & Personnel."}), 409
+            ranked = rank_volunteers_by_distance(graph, dis["location"], {r["id"]: r["location"] for r in avail}, blocked_edges=blocked, speed_kmh=speed)
             if not ranked:
-                return jsonify({"success": False, "error": "No reachable responders (check closed roads)."}), 409
-            ranked.sort(key=lambda r: (float(r["distance_km"]) - (boost_km if vol_groups.get(str(r["volunteer_id"])) in preferred else 0.0), float(r["distance_km"])))
+                return jsonify({"success": False, "error": "No available unit has an open road route to this area."}), 409
+            grp_map = {r["id"]: r["skill_group"] for r in avail}
+            ranked.sort(key=lambda r: (float(r["distance_km"]) - (boost_km if grp_map.get(str(r["volunteer_id"])) in preferred else 0.0), float(r["distance_km"])))
             chosen = ranked[:slots]
             now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
             tcode = dis["tracking_code"] or str(did)
-            chosen_ids = []
+            ids = []
             for c in chosen:
                 vid = str(c["volunteer_id"])
-                chosen_ids.append(vid)
+                ids.append(vid)
                 conn.execute("INSERT INTO disaster_assignments (disaster_id, volunteer_id, assigned_at) VALUES (?, ?, ?)", (did, vid, now))
                 conn.execute("UPDATE volunteers SET is_available = 0, assigned_to = ?, mission_stage = 'EnRoute', admin_message = ? WHERE id = ?", (did, msg, vid))
             conn.execute("UPDATE disasters SET status = CASE WHEN status = 'OnScene' THEN 'OnScene' ELSE 'InProgress' END, verified_by = COALESCE(verified_by, ?) WHERE id = ?", (uname, did))
-            add_timeline(conn, did, "InProgress", uname or "admin", "admin", f"Smart-dispatched {', '.join(chosen_ids)}.")
-            log_audit(conn, uname or "admin", "admin", "SMART_AUTO_ASSIGN", tcode, f"Assigned {', '.join(chosen_ids)}", _client_ip())
-        return jsonify({
-            "success": True,
-            "assigned": [{"volunteer_id": c["volunteer_id"], "distance_km": c["distance_km"], "skill_match": vol_groups.get(str(c["volunteer_id"])) in preferred} for c in chosen],
-            "message": f"Smart-assigned {', '.join(chosen_ids)} to {tcode}.",
-        })
+            add_timeline(conn, did, "InProgress", uname or "", "admin", f"Dispatched nearest qualified unit(s): {', '.join(ids)}.")
+            log_audit(conn, uname or "", "admin", "Auto-Dispatched", tcode, f"Assigned {', '.join(ids)}", _client_ip())
+        return jsonify({"success": True, "assigned": ids, "message": f"Dispatched {', '.join(ids)} to {tcode}."})
 
     @app.route("/api/unassign", methods=["POST"])
     @role_required("admin")
     def unassign():
         d = request.get_json(silent=True) or {}
         try:
-            did = int(d["disaster_id"])
-            vid = str(d["volunteer_id"]).strip()
+            did, vid = int(d["disaster_id"]), str(d["volunteer_id"]).strip()
         except (KeyError, TypeError, ValueError):
-            return jsonify({"success": False, "error": "disaster_id and volunteer_id required."}), 400
+            return jsonify({"success": False, "error": "Invalid request."}), 400
         uname, _ = current_user()
         with get_db(commit=True) as conn:
             if conn.execute("DELETE FROM disaster_assignments WHERE disaster_id = ? AND volunteer_id = ?", (did, vid)).rowcount == 0:
@@ -994,8 +951,8 @@ def create_app() -> Flask:
             rem = conn.execute("SELECT COUNT(*) FROM disaster_assignments WHERE disaster_id = ?", (did,)).fetchone()[0]
             if rem == 0:
                 conn.execute("UPDATE disasters SET status = 'Verified' WHERE id = ? AND status NOT IN ('Resolved', 'Rejected')", (did,))
-            add_timeline(conn, did, "Verified" if rem == 0 else "InProgress", uname or "admin", "admin", f"Recalled {vid} to standby.")
-            log_audit(conn, uname or "admin", "admin", "RECALL_RESPONDER", tcode, f"Released {vid}", _client_ip())
+            add_timeline(conn, did, "Verified" if rem == 0 else "InProgress", uname or "", "admin", f"Recalled unit {vid}.")
+            log_audit(conn, uname or "", "admin", "Unit Recalled", tcode, f"Released {vid}", _client_ip())
         return jsonify({"success": True, "message": f"Recalled {vid} to standby."})
 
     @app.route("/api/resolve", methods=["POST"])
@@ -1005,48 +962,109 @@ def create_app() -> Flask:
         try:
             did = int(d["disaster_id"])
         except (KeyError, TypeError, ValueError):
-            return jsonify({"success": False, "error": "Valid disaster_id required."}), 400
-        notes = str(d.get("closure_notes", "Resolved and verified by EOC.")).strip()[:400]
+            return jsonify({"success": False, "error": "Select an active incident."}), 400
+        notes = str(d.get("closure_notes", "Resolved and cleared.")).strip()[:400]
         now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         uname, _ = current_user()
         with get_db(commit=True) as conn:
             row = conn.execute("SELECT tracking_code, status FROM disasters WHERE id = ?", (did,)).fetchone()
             if not row or row["status"] in ("Resolved", "Rejected"):
-                return jsonify({"success": False, "error": "Active incident not found."}), 404
+                return jsonify({"success": False, "error": "Incident is already closed."}), 409
             tcode = row["tracking_code"] or str(did)
             conn.execute("UPDATE disasters SET status = 'Resolved', closure_notes = ?, resolved_at = ? WHERE id = ?", (notes, now, did))
             conn.execute("UPDATE volunteers SET is_available = 1, assigned_to = NULL, mission_stage = 'Standby', admin_message = NULL WHERE assigned_to = ?", (did,))
             conn.execute("DELETE FROM disaster_assignments WHERE disaster_id = ?", (did,))
-            add_timeline(conn, did, "Resolved", uname or "admin", "admin", notes)
-            log_audit(conn, uname or "admin", "admin", "RESOLVE_INCIDENT", tcode, notes, _client_ip())
-        return jsonify({"success": True, "message": f"Incident {tcode} resolved and responders released."})
+            add_timeline(conn, did, "Resolved", uname or "", "admin", notes)
+            log_audit(conn, uname or "", "admin", "Incident Resolved", tcode, notes, _client_ip())
+        return jsonify({"success": True, "message": f"Case {tcode} marked resolved."})
 
-    # ---- Alerts, Roads & Shelters ----
+    # ---- Plain-English Route, Resource & Network Planners (Zero Jargon!) ----
+    @app.route("/api/plan-route", methods=["POST"])
+    @role_required("admin")
+    def plan_route():
+        d = request.get_json(silent=True) or {}
+        src, dst = str(d.get("from", "")).strip(), str(d.get("to", "")).strip()
+        with get_db() as conn:
+            graph = load_graph_from_db(conn)
+            speed = get_setting_float(get_app_settings(conn), "emergency_speed_kmh", 35.0)
+            blocked = get_blocked_edges(conn)
+        return jsonify(find_shortest_path(graph, src, dst, blocked_edges=blocked, speed_kmh=speed))
+
+    @app.route("/api/plan-resources", methods=["POST"])
+    @role_required("admin")
+    def plan_resources():
+        d = request.get_json(silent=True) or {}
+        try:
+            did = int(d["disaster_id"])
+        except (KeyError, TypeError, ValueError):
+            return jsonify({"error": "Select an active incident."}), 400
+        with get_db() as conn:
+            dis = conn.execute("SELECT tracking_code, type, location, supplies_needed FROM disasters WHERE id = ?", (did,)).fetchone()
+            if not dis:
+                return jsonify({"error": "Incident not found."}), 404
+            settings = get_app_settings(conn)
+            cat = get_disaster_categories(conn, active_only=False).get(dis["type"], {"default_budget": 10, "preferred_skills": set()})
+            skills = get_skill_groups(conn)
+            supplies_cat = get_supply_catalog(conn)
+            vols = [serialize_volunteer(r) for r in conn.execute("SELECT * FROM volunteers WHERE is_available = 1").fetchall()]
+        budget = int(d["budget"]) if d.get("budget") not in (None, "", 0) else cat["default_budget"]
+        res = knapsack_optimize(vols, skill_profiles=skills, preferred_skills=cat["preferred_skills"], budget=budget)
+        sup_items = [s.strip() for s in (dis["supplies_needed"] or "").split(",") if s.strip()]
+        cap = get_setting_int(settings, "supply_truck_capacity", 20)
+        sup_res = get_supplies_allocation(sup_items, supplies_cat, capacity=cap) if sup_items else None
+        return jsonify({
+            "tracking_code": dis["tracking_code"],
+            "incident_type": dis["type"],
+            "area": dis["location"],
+            "budget_limit": res["budget"],
+            "budget_used": res["total_cost"],
+            "readiness_score": res["total_value"],
+            "available_units_checked": res["considered_count"],
+            "recommended_units": [
+                {"id": v["id"], "name": v["name"], "specialty": v["group"], "area": v["location"], "cost_units": v["cost"], "specialty_match": v["skill_match"]}
+                for v in res["selected"]
+            ],
+            "recommended_supplies": sup_res,
+        })
+
+    @app.route("/api/essential-corridors")
+    @role_required("admin")
+    def essential_corridors():
+        with get_db() as conn:
+            graph = load_graph_from_db(conn)
+            blocked = get_blocked_edges(conn)
+        return jsonify(kruskal_mst(graph, blocked))
+
+    @app.route("/api/network-status")
+    @role_required("admin")
+    def network_status():
+        with get_db() as conn:
+            graph = load_graph_from_db(conn)
+            blocked = get_blocked_edges(conn)
+            closed_details = get_blocked_edge_details(conn)
+        _, report = build_connectivity_map(graph, blocked)
+        report["closed_roads"] = closed_details
+        return jsonify(report)
+
+    # ---- Alerts, Road Closures & Facilities ----
     @app.route("/api/alerts", methods=["POST"])
     @role_required("admin")
     def create_alert():
         d = request.get_json(silent=True) or {}
-        title = str(d.get("title", "")).strip()[:120]
-        message = str(d.get("message", "")).strip()[:500]
-        severity = str(d.get("severity", "Warning")).strip()
-        target = str(d.get("target_location", "All Sectors")).strip()
+        title, message = str(d.get("title", "")).strip()[:120], str(d.get("message", "")).strip()[:500]
+        severity, target = str(d.get("severity", "Warning")).strip(), str(d.get("target_location", "All Areas")).strip()
         if len(title) < 4 or len(message) < 8:
-            return jsonify({"success": False, "error": "Title and advisory text are required."}), 400
+            return jsonify({"success": False, "error": "Enter both a headline and advisory message."}), 400
         if severity not in ("Info", "Warning", "Critical"):
-            return jsonify({"success": False, "error": "Invalid severity."}), 400
+            return jsonify({"success": False, "error": "Invalid alert level."}), 400
         now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         uname, _ = current_user()
         with get_db(commit=True) as conn:
-            locs = {r["name"] for r in get_locations(conn)}
-            if target != "All Sectors" and target not in locs:
-                return jsonify({"success": False, "error": "Select All Sectors or an existing sector."}), 400
-            cur = conn.execute(
-                "INSERT INTO public_alerts (title, message, severity, target_location, issued_by, is_active, created_at) VALUES (?, ?, ?, ?, ?, 1, ?)",
-                (title, message, severity, target, uname, now),
-            )
-            aid = int(cur.lastrowid)
-            log_audit(conn, uname or "admin", "admin", "ISSUE_ALERT", f"ALERT-{aid}", f"[{severity}] {title}", _client_ip())
-        return jsonify({"success": True, "alert_id": aid, "message": f"Advisory broadcast to {target}."}), 201
+            if target != "All Areas" and target not in {r["name"] for r in get_locations(conn)}:
+                return jsonify({"success": False, "error": "Select All Areas or a valid location."}), 400
+            aid = int(conn.execute("INSERT INTO public_alerts (title, message, severity, target_location, issued_by, is_active, created_at) VALUES (?, ?, ?, ?, ?, 1, ?)", (title, message, severity, target, uname, now)).lastrowid)
+            log_audit(conn, uname or "", "admin", "Advisory Issued", f"ADV-{aid}", f"[{severity}] {title}", _client_ip())
+        return jsonify({"success": True, "alert_id": aid, "message": f"Official advisory published for {target}."}), 201
 
     @app.route("/api/alerts/<int:alert_id>/toggle", methods=["POST"])
     @role_required("admin")
@@ -1055,10 +1073,10 @@ def create_app() -> Flask:
         with get_db(commit=True) as conn:
             row = conn.execute("SELECT title, is_active FROM public_alerts WHERE id = ?", (alert_id,)).fetchone()
             if not row:
-                return jsonify({"success": False, "error": "Alert not found."}), 404
+                return jsonify({"success": False, "error": "Advisory not found."}), 404
             new_state = 0 if row["is_active"] else 1
             conn.execute("UPDATE public_alerts SET is_active = ? WHERE id = ?", (new_state, alert_id))
-            log_audit(conn, uname or "admin", "admin", "TOGGLE_ALERT", f"ALERT-{alert_id}", f"active={bool(new_state)}", _client_ip())
+            log_audit(conn, uname or "", "admin", "Advisory Updated", f"ADV-{alert_id}", "Published" if new_state else "Archived", _client_ip())
         return jsonify({"success": True, "is_active": bool(new_state)})
 
     @app.route("/api/shelters/<int:shelter_id>/update", methods=["POST"])
@@ -1074,35 +1092,35 @@ def create_app() -> Flask:
             try:
                 occ = max(0, min(cap, int(d.get("occupied", row["occupied"]))))
             except (TypeError, ValueError):
-                return jsonify({"success": False, "error": "Occupied beds must be a number."}), 400
+                return jsonify({"success": False, "error": "Enter a whole number for occupied beds."}), 400
             status = str(d.get("status", row["status"])).strip()
             if status not in ("Open", "Full", "Closed"):
-                return jsonify({"success": False, "error": "Invalid status."}), 400
+                return jsonify({"success": False, "error": "Invalid facility status."}), 400
             if occ >= cap and status == "Open":
                 status = "Full"
             now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
             conn.execute("UPDATE shelters SET occupied = ?, status = ?, updated_at = ? WHERE id = ?", (occ, status, now, shelter_id))
-            log_audit(conn, uname or "admin", "admin", "UPDATE_SHELTER", row["name"], f"{occ}/{cap} {status}", _client_ip())
-        return jsonify({"success": True, "message": f"Updated {row['name']} ({occ}/{cap}, {status})."})
+            log_audit(conn, uname or "", "admin", "Facility Updated", row["name"], f"{occ}/{cap} occupied ({status})", _client_ip())
+        return jsonify({"success": True, "message": f"Updated {row['name']}."})
 
     @app.route("/api/block-road", methods=["POST"])
     @role_required("admin")
     def block_road():
         d = request.get_json(silent=True) or {}
         a, b = str(d.get("from", "")).strip(), str(d.get("to", "")).strip()
-        reason = str(d.get("reason", "Hazard / Emergency closure")).strip()[:200]
+        reason = str(d.get("reason", "Road closed due to hazard")).strip()[:200]
         u, v = (a, b) if a < b else (b, a)
         now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         uname, _ = current_user()
         with get_db(commit=True) as conn:
             graph = load_graph_from_db(conn)
             if not graph.has_edge(a, b):
-                return jsonify({"success": False, "error": f"No direct road connects '{a}' and '{b}'."}), 400
+                return jsonify({"success": False, "error": "No direct road connects those areas."}), 400
             if conn.execute("SELECT 1 FROM blocked_roads WHERE loc_a = ? AND loc_b = ?", (u, v)).fetchone():
-                return jsonify({"success": False, "error": "Road is already closed."}), 409
+                return jsonify({"success": False, "error": "Road is already marked closed."}), 409
             conn.execute("INSERT INTO blocked_roads (loc_a, loc_b, blocked_by, reason, blocked_at) VALUES (?, ?, ?, ?, ?)", (u, v, uname, reason, now))
-            log_audit(conn, uname or "admin", "admin", "BLOCK_ROAD", f"{u} <-> {v}", reason, _client_ip())
-        return jsonify({"success": True, "message": f"Closed road {u} ↔ {v}."})
+            log_audit(conn, uname or "", "admin", "Road Closed", f"{u} – {v}", reason, _client_ip())
+        return jsonify({"success": True, "message": f"Marked {u} – {v} closed. Routes will detour automatically."})
 
     @app.route("/api/unblock-road", methods=["POST"])
     @role_required("admin")
@@ -1113,35 +1131,27 @@ def create_app() -> Flask:
         uname, _ = current_user()
         with get_db(commit=True) as conn:
             if conn.execute("DELETE FROM blocked_roads WHERE loc_a = ? AND loc_b = ?", (u, v)).rowcount == 0:
-                return jsonify({"success": False, "error": "Road was not closed."}), 404
-            log_audit(conn, uname or "admin", "admin", "UNBLOCK_ROAD", f"{u} <-> {v}", "Reopened", _client_ip())
-        return jsonify({"success": True, "message": f"Reopened road {u} ↔ {v}."})
+                return jsonify({"success": False, "error": "Road is not closed."}), 404
+            log_audit(conn, uname or "", "admin", "Road Reopened", f"{u} – {v}", "Traffic restored", _client_ip())
+        return jsonify({"success": True, "message": f"Reopened {u} – {v}."})
 
-    # ---- Master Data & Settings CRUD (Admin — Real DB Editing, Zero Code Changes!) ----
-    @app.route("/api/admin/master-data")
+    # ---- Units, Facilities, Areas & District Settings ----
+    @app.route("/api/admin/directory")
     @role_required("admin")
-    def admin_master_data():
+    def admin_directory():
         with get_db() as conn:
             return jsonify({
-                "settings": [dict(r) for r in conn.execute("SELECT key, value, description, updated_at FROM app_settings ORDER BY key").fetchall()],
+                "settings": [dict(r) for r in conn.execute("SELECT key, value, description FROM app_settings ORDER BY key").fetchall()],
                 "locations": get_locations(conn),
-                "roads": [dict(r) for r in conn.execute("SELECT loc_a, loc_b, distance_km, road_type FROM roads ORDER BY loc_a, loc_b").fetchall()],
                 "skill_groups": list(get_skill_groups(conn).values()),
-                "categories": [
-                    {"name": c["name"], "default_budget": c["default_budget"], "default_sla_min": c["default_sla_min"], "preferred_skills": sorted(c["preferred_skills"]), "is_active": c["is_active"]}
-                    for c in get_disaster_categories(conn, active_only=False).values()
-                ],
-                "supplies": list(get_supply_catalog(conn).values()),
-                "shelters": [serialize_shelter(r) for r in conn.execute("SELECT * FROM shelters ORDER BY name").fetchall()],
+                "volunteers": [serialize_volunteer(r) for r in conn.execute("SELECT * FROM volunteers ORDER BY id").fetchall()],
+                "shelters": [serialize_shelter(r) for r in conn.execute("SELECT * FROM shelters ORDER BY kind, name").fetchall()],
             })
 
     @app.route("/api/admin/settings", methods=["POST"])
     @role_required("admin")
     def update_settings():
-        d = request.get_json(silent=True) or {}
-        updates = d.get("settings") or d
-        if not isinstance(updates, dict):
-            return jsonify({"success": False, "error": "Invalid settings payload."}), 400
+        updates = (request.get_json(silent=True) or {}).get("settings") or {}
         now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         uname, _ = current_user()
         changed = []
@@ -1149,90 +1159,15 @@ def create_app() -> Flask:
             for k, v in updates.items():
                 if k not in EDITABLE_SETTINGS_KEYS:
                     continue
-                val_s = str(v).strip()[:120]
+                val_s = str(v).strip()[:160]
                 if not val_s:
                     continue
                 conn.execute("UPDATE app_settings SET value = ?, updated_at = ? WHERE key = ?", (val_s, now, k))
-                changed.append(f"{k}={val_s}")
+                changed.append(k)
             if not changed:
-                return jsonify({"success": False, "error": "No valid settings provided."}), 400
-            log_audit(conn, uname or "admin", "admin", "UPDATE_SETTINGS", "app_settings", ", ".join(changed)[:450], _client_ip())
-        return jsonify({"success": True, "message": f"Updated {len(changed)} setting(s)."})
-
-    @app.route("/api/admin/locations", methods=["POST"])
-    @role_required("admin")
-    def add_location():
-        d = request.get_json(silent=True) or {}
-        name = str(d.get("name", "")).strip()[:60]
-        zone = str(d.get("zone_code", "")).strip()[:16]
-        try:
-            lat, lon = float(d["lat"]), float(d["lon"])
-        except (KeyError, TypeError, ValueError):
-            return jsonify({"success": False, "error": "Name, latitude, and longitude are required."}), 400
-        if len(name) < 2 or not (-90 <= lat <= 90) or not (-180 <= lon <= 180):
-            return jsonify({"success": False, "error": "Enter a valid sector name and lat/lon coordinates."}), 400
-        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        uname, _ = current_user()
-        with get_db(commit=True) as conn:
-            if conn.execute("SELECT 1 FROM locations WHERE name = ?", (name,)).fetchone():
-                return jsonify({"success": False, "error": "Sector already exists."}), 409
-            conn.execute("INSERT INTO locations (name, lat, lon, zone_code, created_at) VALUES (?, ?, ?, ?, ?)", (name, lat, lon, zone, now))
-            log_audit(conn, uname or "admin", "admin", "ADD_LOCATION", name, f"({lat}, {lon}) {zone}", _client_ip())
-        return jsonify({"success": True, "message": f"Added sector '{name}'."}), 201
-
-    @app.route("/api/admin/roads", methods=["POST"])
-    @role_required("admin")
-    def add_road():
-        d = request.get_json(silent=True) or {}
-        a, b = str(d.get("loc_a", "")).strip(), str(d.get("loc_b", "")).strip()
-        rtype = str(d.get("road_type", "Arterial")).strip()[:30]
-        try:
-            dist = float(d["distance_km"])
-        except (KeyError, TypeError, ValueError):
-            return jsonify({"success": False, "error": "Select two sectors and enter distance_km."}), 400
-        if a == b or dist <= 0:
-            return jsonify({"success": False, "error": "Sectors must differ and distance must be > 0."}), 400
-        u, v = (a, b) if a < b else (b, a)
-        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        uname, _ = current_user()
-        with get_db(commit=True) as conn:
-            if not conn.execute("SELECT 1 FROM locations WHERE name = ?", (u,)).fetchone() or not conn.execute("SELECT 1 FROM locations WHERE name = ?", (v,)).fetchone():
-                return jsonify({"success": False, "error": "Both sectors must exist in locations table."}), 400
-            conn.execute(
-                "INSERT INTO roads (loc_a, loc_b, distance_km, road_type, created_at) VALUES (?, ?, ?, ?, ?) "
-                "ON CONFLICT(loc_a, loc_b) DO UPDATE SET distance_km = excluded.distance_km, road_type = excluded.road_type",
-                (u, v, round(dist, 2), rtype, now),
-            )
-            log_audit(conn, uname or "admin", "admin", "UPSERT_ROAD", f"{u} <-> {v}", f"{dist} km ({rtype})", _client_ip())
-        return jsonify({"success": True, "message": f"Saved road {u} ↔ {v} ({dist} km)."}), 201
-
-    @app.route("/api/admin/shelters", methods=["POST"])
-    @role_required("admin")
-    def add_shelter():
-        d = request.get_json(silent=True) or {}
-        name = str(d.get("name", "")).strip()[:100]
-        kind = str(d.get("kind", "Shelter")).strip()
-        loc = str(d.get("location", "")).strip()
-        phone = str(d.get("contact_phone", "")).strip()[:24]
-        try:
-            cap = int(d["capacity"])
-        except (KeyError, TypeError, ValueError):
-            return jsonify({"success": False, "error": "Capacity must be a positive number."}), 400
-        if len(name) < 3 or kind not in ("Shelter", "Hospital", "Relief Camp") or cap <= 0:
-            return jsonify({"success": False, "error": "Enter valid name, kind, and capacity > 0."}), 400
-        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        uname, _ = current_user()
-        with get_db(commit=True) as conn:
-            if not conn.execute("SELECT 1 FROM locations WHERE name = ?", (loc,)).fetchone():
-                return jsonify({"success": False, "error": "Sector does not exist."}), 400
-            if conn.execute("SELECT 1 FROM shelters WHERE name = ?", (name,)).fetchone():
-                return jsonify({"success": False, "error": "Shelter name already exists."}), 409
-            conn.execute(
-                "INSERT INTO shelters (name, kind, location, capacity, occupied, contact_phone, status, updated_at) VALUES (?, ?, ?, ?, 0, ?, 'Open', ?)",
-                (name, kind, loc, cap, phone, now),
-            )
-            log_audit(conn, uname or "admin", "admin", "ADD_SHELTER", name, f"{kind} @ {loc} cap={cap}", _client_ip())
-        return jsonify({"success": True, "message": f"Added facility '{name}'."}), 201
+                return jsonify({"success": False, "error": "No valid settings supplied."}), 400
+            log_audit(conn, uname or "", "admin", "Settings Updated", f"{len(changed)} setting(s)", ", ".join(changed)[:400], _client_ip())
+        return jsonify({"success": True, "message": f"Saved {len(changed)} district setting(s)."})
 
     @app.route("/api/admin/responders", methods=["POST"])
     @role_required("admin")
@@ -1242,30 +1177,99 @@ def create_app() -> Flask:
         rname = str(d.get("name", "")).strip()[:80]
         grp = str(d.get("skill_group", "")).strip()
         loc = str(d.get("location", "")).strip()
+        phone = str(d.get("phone", "")).strip()[:20]
         pw = str(d.get("password", ""))
-        if not re.match(r"^[A-Za-z0-9_.-]{2,24}$", rid) or len(pw) < 4 or not rname:
-            return jsonify({"success": False, "error": "Enter valid ID, name, and password (>= 4 chars)."}), 400
+        if not re.match(r"^[A-Za-z0-9_.-]{2,24}$", rid) or not rname or len(pw) < Settings.MIN_PASSWORD_LEN:
+            return jsonify({"success": False, "error": f"Enter a valid unit ID, name, and password (at least {Settings.MIN_PASSWORD_LEN} characters)."}), 400
         now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         uname, _ = current_user()
         with get_db(commit=True) as conn:
             if not conn.execute("SELECT 1 FROM skill_groups WHERE name = ?", (grp,)).fetchone():
-                return jsonify({"success": False, "error": "Select a valid skill group."}), 400
+                return jsonify({"success": False, "error": "Select a valid specialty."}), 400
             if not conn.execute("SELECT 1 FROM locations WHERE name = ?", (loc,)).fetchone():
-                return jsonify({"success": False, "error": "Select a valid base sector."}), 400
+                return jsonify({"success": False, "error": "Select a valid base area."}), 400
             if conn.execute("SELECT 1 FROM users WHERE username = ?", (rid,)).fetchone() or conn.execute("SELECT 1 FROM volunteers WHERE id = ?", (rid,)).fetchone():
-                return jsonify({"success": False, "error": "Responder ID already exists."}), 409
-            conn.execute("INSERT INTO users (username, password_hash, role, full_name, phone, created_at) VALUES (?, ?, 'volunteer', ?, '', ?)", (rid, generate_password_hash(pw), rname, now))
-            conn.execute("INSERT INTO volunteers (id, name, skill_group, location, is_available, mission_stage) VALUES (?, ?, ?, ?, 1, 'Standby')", (rid, rname, grp, loc))
-            log_audit(conn, uname or "admin", "admin", "ADD_RESPONDER", rid, f"{rname} ({grp}) @ {loc}", _client_ip())
-        return jsonify({"success": True, "message": f"Added responder {rid} ({grp})."}), 201
+                return jsonify({"success": False, "error": "A unit with that ID already exists."}), 409
+            conn.execute("INSERT INTO users (username, password_hash, role, full_name, phone, created_at) VALUES (?, ?, 'volunteer', ?, ?, ?)", (rid, generate_password_hash(pw), rname, phone, now))
+            conn.execute("INSERT INTO volunteers (id, name, skill_group, location, phone, is_available, mission_stage) VALUES (?, ?, ?, ?, ?, 1, 'Standby')", (rid, rname, grp, loc, phone))
+            log_audit(conn, uname or "", "admin", "Unit Created", rid, f"{rname} ({grp}) based at {loc}", _client_ip())
+        return jsonify({"success": True, "message": f"Created field unit {rid} ({rname})."}), 201
 
-    # ---- Audit Log, CSV Export & Live Introspected System Design ----
+    @app.route("/api/admin/shelters", methods=["POST"])
+    @role_required("admin")
+    def add_shelter():
+        d = request.get_json(silent=True) or {}
+        name, kind, loc = str(d.get("name", "")).strip()[:100], str(d.get("kind", "Shelter")).strip(), str(d.get("location", "")).strip()
+        addr, phone = str(d.get("address", "")).strip()[:200], str(d.get("contact_phone", "")).strip()[:24]
+        try:
+            cap = int(d["capacity"])
+        except (KeyError, TypeError, ValueError):
+            return jsonify({"success": False, "error": "Enter a valid bed capacity."}), 400
+        if len(name) < 3 or kind not in ("Hospital", "Relief Camp", "Shelter", "Staging Ground") or cap <= 0:
+            return jsonify({"success": False, "error": "Enter valid facility details."}), 400
+        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        uname, _ = current_user()
+        with get_db(commit=True) as conn:
+            loc_row = conn.execute("SELECT lat, lon FROM locations WHERE name = ?", (loc,)).fetchone()
+            if not loc_row:
+                return jsonify({"success": False, "error": "Select a valid area."}), 400
+            if conn.execute("SELECT 1 FROM shelters WHERE name = ?", (name,)).fetchone():
+                return jsonify({"success": False, "error": "Facility already exists."}), 409
+            conn.execute("INSERT INTO shelters (name, kind, location, address, lat, lon, capacity, occupied, contact_phone, status, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, 'Open', ?)", (name, kind, loc, addr, loc_row["lat"], loc_row["lon"], cap, phone, now))
+            log_audit(conn, uname or "", "admin", "Facility Added", name, f"{kind} at {loc} (Cap {cap})", _client_ip())
+        return jsonify({"success": True, "message": f"Added {name}."}), 201
+
+    @app.route("/api/admin/locations", methods=["POST"])
+    @role_required("admin")
+    def add_location():
+        d = request.get_json(silent=True) or {}
+        name, zc, lm = str(d.get("name", "")).strip()[:60], str(d.get("zone_code", "")).strip()[:16], str(d.get("landmark", "")).strip()[:120]
+        try:
+            lat, lon = float(d["lat"]), float(d["lon"])
+        except (KeyError, TypeError, ValueError):
+            return jsonify({"success": False, "error": "Enter valid area name and GPS coordinates."}), 400
+        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        uname, _ = current_user()
+        with get_db(commit=True) as conn:
+            if conn.execute("SELECT 1 FROM locations WHERE name = ?", (name,)).fetchone():
+                return jsonify({"success": False, "error": "Area already exists."}), 409
+            conn.execute("INSERT INTO locations (name, lat, lon, zone_code, landmark, created_at) VALUES (?, ?, ?, ?, ?, ?)", (name, lat, lon, zc, lm, now))
+            log_audit(conn, uname or "", "admin", "Area Added", name, f"({lat}, {lon})", _client_ip())
+        return jsonify({"success": True, "message": f"Added area {name}."}), 201
+
+    @app.route("/api/admin/roads", methods=["POST"])
+    @role_required("admin")
+    def add_road():
+        d = request.get_json(silent=True) or {}
+        a, b = str(d.get("loc_a", "")).strip(), str(d.get("loc_b", "")).strip()
+        rname = str(d.get("road_name", "")).strip()[:80]
+        try:
+            dist = float(d["distance_km"])
+            tmin = float(d.get("typical_min", round((dist / 30.0) * 60.0, 1)))
+        except (KeyError, TypeError, ValueError):
+            return jsonify({"success": False, "error": "Enter valid road distance."}), 400
+        if a == b or dist <= 0:
+            return jsonify({"success": False, "error": "Select two distinct areas and positive distance."}), 400
+        u, v = (a, b) if a < b else (b, a)
+        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        uname, _ = current_user()
+        with get_db(commit=True) as conn:
+            if not conn.execute("SELECT 1 FROM locations WHERE name = ?", (u,)).fetchone() or not conn.execute("SELECT 1 FROM locations WHERE name = ?", (v,)).fetchone():
+                return jsonify({"success": False, "error": "Both areas must exist."}), 400
+            conn.execute(
+                "INSERT INTO roads (loc_a, loc_b, road_name, distance_km, typical_min, geometry_json, created_at) VALUES (?, ?, ?, ?, ?, '[]', ?) "
+                "ON CONFLICT(loc_a, loc_b) DO UPDATE SET road_name = excluded.road_name, distance_km = excluded.distance_km, typical_min = excluded.typical_min",
+                (u, v, rname, round(dist, 2), max(1.0, round(tmin, 1)), now),
+            )
+            log_audit(conn, uname or "", "admin", "Road Saved", f"{u} – {v}", f"{rname} ({dist} km)", _client_ip())
+        return jsonify({"success": True, "message": f"Saved road {u} – {v}."}), 201
+
+    # ---- Activity Log & CSV Situation Report ----
     @app.route("/api/admin/audit-logs")
     @role_required("admin")
     def audit_logs():
         with get_db() as conn:
-            rows = conn.execute("SELECT id, actor, actor_role, action, target, details, ip_address, created_at FROM audit_logs ORDER BY id DESC LIMIT 100").fetchall()
-        return jsonify([dict(r) for r in rows])
+            return jsonify([dict(r) for r in conn.execute("SELECT id, actor, actor_role, action, target, details, ip_address, created_at FROM audit_logs ORDER BY id DESC LIMIT 100").fetchall()])
 
     @app.route("/api/admin/export-csv")
     @role_required("admin")
@@ -1273,10 +1277,10 @@ def create_app() -> Flask:
         uname, _ = current_user()
         with get_db(commit=True) as conn:
             rows = [serialize_disaster(r, conn, include_internal=True) for r in conn.execute("SELECT * FROM disasters ORDER BY id DESC").fetchall()]
-            log_audit(conn, uname or "admin", "admin", "EXPORT_SITREP_CSV", f"{len(rows)} rows", "Downloaded CSV report", _client_ip())
+            log_audit(conn, uname or "", "admin", "Report Exported", f"{len(rows)} case(s)", "CSV Situation Report", _client_ip())
         buf = io.StringIO()
         writer = csv.writer(buf)
-        writer.writerow(["Tracking Code", "Type", "Sector", "Severity", "Emergency", "People Affected", "Photo Proofs", "Status", "SLA (min)", "SLA Breached", "Assigned", "Reported By", "Created At", "Resolved At", "Notes / Rejection Reason"])
+        writer.writerow(["Case ID", "Category", "Area", "Priority", "Life-Threatening", "Affected", "Photos", "Status", "Target Response (min)", "Overdue", "Assigned Units", "Reported By", "Reported At", "Closed At", "Resolution / Dismissal Notes"])
         for x in rows:
             writer.writerow([
                 _csv_safe(x["tracking_code"]), _csv_safe(x["type"]), _csv_safe(x["location"]),
@@ -1287,120 +1291,7 @@ def create_app() -> Flask:
                 _csv_safe(x.get("rejection_reason") or x.get("closure_notes") or ""),
             ])
         csv_bytes = ("\ufeff" + buf.getvalue()).encode("utf-8")
-        fname = f"SitRep_{datetime.now().strftime('%Y%m%d_%H%M')}.csv"
-        return Response(csv_bytes, mimetype="text/csv; charset=utf-8", headers={"Content-Disposition": f'attachment; filename="{fname}"'})
-
-    @app.route("/api/admin/system-design")
-    @role_required("admin")
-    def system_design():
-        with get_db() as conn:
-            tables = list_tables_metadata(conn)
-            s = get_app_settings(conn)
-            graph = load_graph_from_db(conn)
-        return jsonify({
-            "db_path": Settings.DB_PATH.name,
-            "db_engine": "SQLite 3 (WAL mode, Foreign Keys enforced, parameterized SQL)",
-            "graph_stats": {"sectors": len(graph.get_all_nodes()), "roads": len(graph.get_unique_edges())},
-            "tables": tables,
-            "sla_rules": {
-                "critical_min": get_setting_int(s, "sla_critical_min", 15),
-                "high_min": get_setting_int(s, "sla_high_min", 30),
-                "standard_min": get_setting_int(s, "sla_standard_min", 60),
-                "require_photo_proof": get_setting_bool(s, "require_photo_proof", False),
-                "max_upload_mb": Settings.MAX_UPLOAD_MB,
-            },
-            "security_controls": [
-                "Werkzeug salted PBKDF2 password hashing",
-                "HttpOnly + SameSite=Lax server sessions",
-                "Strict per-endpoint RBAC (@role_required)",
-                f"Login brute-force throttling ({Settings.LOGIN_RATE_LIMIT_MAX} failures / {int(Settings.LOGIN_RATE_LIMIT_WINDOW_S)}s -> HTTP 429)",
-                "Image magic-byte verification (JPEG/PNG/WEBP), UUID storage & SHA-256 chain-of-custody",
-                "RBAC-gated evidence streaming with CSP sandbox & nosniff",
-                "Anti-hoax rejection workflow with mandatory reason & audit trail",
-                "CSP, X-Frame-Options: DENY, X-Content-Type-Options: nosniff, CSV formula guard",
-            ],
-            "algorithms": [
-                {"name": "Max-Heap Priority Queue", "complexity": "O(log n) push/pop", "purpose": "Incident triage ordering"},
-                {"name": "Dijkstra Shortest Path", "complexity": "O((V+E) log V)", "purpose": "Safe responder & shelter routing"},
-                {"name": "A* Search (Haversine)", "complexity": "O((V+E) log V) pruned", "purpose": "Admissible heuristic route comparison"},
-                {"name": "Kruskal MST + Union-Find", "complexity": "O(E log E)", "purpose": "Minimum backbone network & connectivity"},
-                {"name": "Tarjan Bridge Finding", "complexity": "O(V+E)", "purpose": "Critical single-point-of-failure corridors"},
-                {"name": "0/1 Knapsack DP vs Greedy", "complexity": "O(n × W)", "purpose": "DB-driven responder & relief budget allocation"},
-            ],
-        })
-
-    # ---- DAA Optimization Lab Endpoints (Admin Only, 100% DB-Driven!) ----
-    @app.route("/api/compare-routing", methods=["POST"])
-    @role_required("admin")
-    def compare_routing():
-        d = request.get_json(silent=True) or {}
-        src, dst = str(d.get("from", "")).strip(), str(d.get("to", "")).strip()
-        with get_db() as conn:
-            graph = load_graph_from_db(conn)
-            speed = get_setting_float(get_app_settings(conn), "emergency_speed_kmh", 35.0)
-            blocked = get_blocked_edges(conn)
-        return jsonify(compare_dijkstra_vs_astar(graph, src, dst, blocked_edges=blocked, speed_kmh=speed))
-
-    @app.route("/api/optimize", methods=["POST"])
-    @role_required("admin")
-    def optimize():
-        d = request.get_json(silent=True) or {}
-        try:
-            did = int(d["disaster_id"])
-        except (KeyError, TypeError, ValueError):
-            return jsonify({"error": "Valid disaster_id required."}), 400
-        with get_db() as conn:
-            dis = conn.execute("SELECT type, location, supplies_needed FROM disasters WHERE id = ?", (did,)).fetchone()
-            if not dis:
-                return jsonify({"error": "Incident not found."}), 404
-            settings = get_app_settings(conn)
-            cats = get_disaster_categories(conn, active_only=False)
-            skills = get_skill_groups(conn)
-            supplies_cat = get_supply_catalog(conn)
-            vols = [serialize_volunteer(r) for r in conn.execute("SELECT * FROM volunteers WHERE is_available = 1").fetchall()]
-        cat = cats.get(dis["type"], {"default_budget": 10, "preferred_skills": set()})
-        budget = int(d["budget"]) if d.get("budget") not in (None, "", 0) else cat["default_budget"]
-        ks = knapsack_optimize(vols, skill_profiles=skills, preferred_skills=cat["preferred_skills"], budget=budget)
-        sup_items = [s.strip() for s in (dis["supplies_needed"] or "").split(",") if s.strip()]
-        cap = get_setting_int(settings, "supply_truck_capacity", 20)
-        sup_res = get_supplies_allocation(sup_items, supplies_cat, capacity=cap) if sup_items else None
-        return jsonify({"disaster_id": did, "disaster_type": dis["type"], "disaster_location": dis["location"], "knapsack": ks, "supplies": sup_res})
-
-    @app.route("/api/mst", methods=["GET", "POST"])
-    @role_required("admin")
-    def mst():
-        with get_db() as conn:
-            graph = load_graph_from_db(conn)
-            blocked = get_blocked_edges(conn)
-        return jsonify(kruskal_mst(graph, blocked))
-
-    @app.route("/api/connectivity", methods=["GET", "POST"])
-    @role_required("admin")
-    def connectivity():
-        with get_db() as conn:
-            graph = load_graph_from_db(conn)
-            blocked = get_blocked_edges(conn)
-        _, report = build_connectivity_map(graph, blocked)
-        report["blocked_roads"] = [{"from": a, "to": b} for a, b in blocked]
-        return jsonify(report)
-
-    @app.route("/api/reachability", methods=["POST"])
-    @role_required("admin")
-    def reachability():
-        d = request.get_json(silent=True) or {}
-        try:
-            did = int(d["disaster_id"])
-            vid = str(d["volunteer_id"]).strip()
-        except (KeyError, TypeError, ValueError):
-            return jsonify({"error": "volunteer_id and disaster_id required."}), 400
-        with get_db() as conn:
-            graph = load_graph_from_db(conn)
-            v = conn.execute("SELECT location FROM volunteers WHERE id = ?", (vid,)).fetchone()
-            dis = conn.execute("SELECT location FROM disasters WHERE id = ?", (did,)).fetchone()
-            blocked = get_blocked_edges(conn)
-        if not v or not dis:
-            return jsonify({"error": "Responder or incident not found."}), 404
-        return jsonify(check_pair_connectivity(graph, v["location"], dis["location"], blocked))
+        return Response(csv_bytes, mimetype="text/csv; charset=utf-8", headers={"Content-Disposition": f'attachment; filename="DEOC_Situation_Report_{datetime.now().strftime("%Y%m%d_%H%M")}.csv"'})
 
     return app
 
@@ -1408,5 +1299,5 @@ def create_app() -> Flask:
 app = create_app()
 
 if __name__ == "__main__":
-    print(f"\n  ResQFlow 4.0 running -> http://{Settings.FLASK_HOST}:{Settings.FLASK_PORT}\n")
+    print(f"\n  Dehradun DEOC — ResQFlow running at http://{Settings.FLASK_HOST}:{Settings.FLASK_PORT}\n")
     app.run(host=Settings.FLASK_HOST, port=Settings.FLASK_PORT, debug=Settings.FLASK_DEBUG, threaded=True)
