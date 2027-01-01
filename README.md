@@ -1,41 +1,55 @@
-# ResQFlow 2.0
+# ResQFlow 3.0 — Dehradun District Emergency Operations Center (Gov-Grade Edition)
 
-[![CI](https://github.com/Sayam785/DAA_DISASTER_MANAGEMENT_SYSTEM/actions/workflows/ci.yml/badge.svg)](https://github.com/Sayam785/DAA_DISASTER_MANAGEMENT_SYSTEM/actions/workflows/ci.yml)
+A role-segregated, database-backed disaster response and DAA optimization platform built with **Flask**, **SQLite 3 (WAL + Foreign Keys, PostgreSQL-ready DDL)**, **OpenStreetMap + Leaflet**, and six production graph/optimization algorithms.
 
-End-to-end disaster response and route optimization platform built for **Dehradun's road network** using **Python Flask**, **SQLite (WAL)**, **Leaflet**, and classical **Design & Analysis of Algorithms**.
+## Strict 3-Role Access Control ("Show Only What Each Role Needs")
 
-## Algorithms Implemented (Integrated End to End)
-| Algorithm | Module | Complexity | Role in ResQFlow |
+| Role | Demo Login | Workspace & Allowed Actions | Explicitly Blocked (HTTP 403) |
 |---|---|---|---|
-| Weighted Undirected Graph (Adjacency List) | `graph_engine.py` | `O(V + E)` space | Deduplicated 10-node, 17-edge Dehradun city network |
-| Max-Heap Priority Queue (lazy deletion) | `priority_engine.py` | `O(log n)` push/pop | Orders active incidents by Emergency > Severity > Time |
-| Dijkstra Shortest Path | `dijkstra_engine.py` | `O((V + E) log V)` | Optimal volunteer-to-incident routes & smart auto-dispatch |
-| A\* Search (Haversine heuristic) | `dijkstra_engine.py` | `O((V + E) log V)` worst | Side-by-side comparison vs Dijkstra (nodes explored & path cost) |
-| 0/1 Knapsack DP vs Greedy Ratio | `optimisation_engine.py` | `O(n · W)` vs `O(n log n)` | Optimal responder/supply selection under budget with optimality gap |
-| Disjoint Set Union (Path Compression + Rank) | `unionfind_engine.py` | `O(α(n))` amortized | Live connectivity & isolated-zone detection during road blocks |
-| Kruskal's Minimum Spanning Tree | `unionfind_engine.py` | `O(E log E)` | Minimum-km emergency backbone drawn directly on the map |
-| Tarjan's Bridge Finding | `graph_engine.py` | `O(V + E)` | Highlights single-point-of-failure roads on the live map |
+| **Citizen (`user`)** | `user1`–`user5` / `1234` (or self-register) | Submit text-only emergency reports (tracking ID `DDN-YYYY-XXXX`, zero photo uploads), track **own** reports & status timeline, find nearest open **shelters/hospitals** via safe road distance, read **public advisories** & road closures | DAA algorithms, MST/Tarjan/Knapsack, responder rosters, other citizens' reports, audit logs, admin controls |
+| **Responder (`volunteer`)** | `v101`–`v120` / `1234` | View assigned mission & EOC instructions, update stage (`En Route` → `On Scene` → `Stabilized`), update sector check-in, follow **safe Dijkstra route** avoiding closures, view nearest open referral hospitals/shelters, submit **Field SitReps** | Citizen report form, DAA Lab, road-closure toggles, alert broadcasting, shelter editing, audit logs |
+| **Admin / EOC (`admin`)** | `admin` / `admin123` | Command Overview (KPIs + charts + CSV SitRep export), Max-Heap Triage with SLA countdown & breach alerts, Smart Auto-Assign (Dijkstra + skill affinity), Live GIS Command Map, Public Advisories & Shelter Capacity Manager, Network & DAA Lab, Immutable Audit Ledger & live System Design | — |
 
-## Key Engineering Upgrades (v2.0)
-- **Persistent SQLite database** (`resqflow.db` auto-seeded on first start) replacing volatile in-memory dicts.
-- **Role-based authentication** (`admin`, `volunteer`, `user`) with **Werkzeug password hashing**, `HttpOnly`/`SameSite=Lax` sessions, and registration.
-- **Smart auto-assignment**: dispatches the nearest reachable available responders ranked by **Dijkstra road distance + skill-group affinity**.
-- **Security fixes**: removed hardcoded `debug=True`/`0.0.0.0`, added server-side role checks, and escaped all user content in the frontend to prevent XSS.
-- **Cleanup**: removed duplicate graph edges, unused CSS, and stray unrelated files (`pranav.html`, `.vscode/settings.json`).
+## Relational Database Schema (`schema.sql` — 10 Tables)
 
-## Quick Start
+- `users`, `volunteers`, `disasters`, `disaster_assignments`, `volunteer_updates`
+- `incident_timeline` (verified stage milestones per incident)
+- `blocked_roads` (with closure reason & actor)
+- `shelters` (6 Dehradun shelters/hospitals with capacity, occupied beds & status)
+- `public_alerts` (sector-targeted civic safety advisories)
+- `audit_logs` (immutable authentication & mutation ledger)
+
+Existing ResQFlow 2.0 SQLite databases are upgraded **non-destructively** on startup (preserving all rows and IDs).
+
+## DAA Engines (Admin / EOC Command Lab)
+
+- **Max-Heap Priority Queue** (`priority_engine.py`) — Emergency flag > Severity (1–10) > Report Age
+- **Dijkstra & A\* Search** (`dijkstra_engine.py`) — Admissible Haversine heuristic, side-by-side comparison, shelter & responder routing
+- **Kruskal MST & Union-Find** (`unionfind_engine.py`) — Minimum road backbone & component connectivity
+- **Tarjan Bridge Detection** (`graph_engine.py`) — Single-point-of-failure corridors (`O(V + E)`)
+- **0/1 Knapsack DP vs Greedy** (`optimisation_engine.py`) — Optimal responder & relief supply budget allocation
+
+## Security & Hardening
+
+- Salted PBKDF2 password hashing (`Werkzeug`), `HttpOnly` / `SameSite=Lax` sessions
+- Role-tab mismatch protection & login brute-force throttling (8 failures / 60s → HTTP 429)
+- `CSP`, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy`
+- XSS-escaped DOM rendering, CSV formula-injection neutralization, zero photo/file upload endpoints
+
+## Run Locally (Windows)
+
+Double-click `Run_ResQFlow.bat`, or run:
+
 ```powershell
-pip install -r requirements.txt
+python -m pip install -r requirements.txt
 python app.py
 ```
-Open **`http://127.0.0.1:5000`** *(or double-click `Run_ResQFlow.bat` on Windows)*.
 
-### Demo Accounts (seeded once on empty DB)
-- **Admin:** `admin` / `admin123`
-- **Volunteers:** `v101`–`v120` / `1234`
-- **Citizens:** `user1`–`user5` / `1234` *(or register a new account)*
+Open `http://127.0.0.1:5000` (override port with `FLASK_PORT=5050` if port 5000 is busy).
 
-## Running Tests
+## Tests
+
 ```powershell
+python -m compileall -q app.py db.py graph_engine.py dijkstra_engine.py priority_engine.py unionfind_engine.py optimisation_engine.py
 python -m unittest discover -s tests -p "test_*.py" -v
 ```

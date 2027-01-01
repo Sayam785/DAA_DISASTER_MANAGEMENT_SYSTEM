@@ -3,114 +3,326 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>ResQFlow 2.0 — Disaster Response &amp; DAA Route Optimization</title>
+  <title>ResQFlow 3.0 — Dehradun Emergency Operations Center</title>
   <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
-  <link rel="stylesheet" href="styles.css">
+  <link rel="stylesheet" href="styles.css?v=3.0">
 </head>
 <body>
   <header class="topbar">
     <div class="brand">
       <span class="brand-mark">RF</span>
       <div>
-        <strong>ResQFlow <span class="muted">2.0</span></strong>
-        <small>Dehradun Disaster Response &amp; DAA Engine</small>
+        <strong>ResQFlow <span class="muted">3.0</span></strong>
+        <small>District Emergency Operations Center · Dehradun</small>
       </div>
     </div>
+    <div class="topbar-center">
+      <span class="helpline-pill">Emergency <strong>112</strong></span>
+      <span class="helpline-pill">DEOC <strong>1077</strong></span>
+      <span class="helpline-pill">Ambulance <strong>108</strong></span>
+    </div>
     <div class="topbar-right hidden" id="hdr-user">
+      <span class="role-badge" id="hdr-role"></span>
       <span class="user-chip" id="hdr-name"></span>
-      <button type="button" class="btn btn-secondary btn-sm" id="logout-btn">Logout</button>
+      <button type="button" class="btn btn-secondary btn-sm" id="logout-btn">Sign Out</button>
     </div>
   </header>
 
-  <!-- Auth View -->
+  <!-- Official Role-Scoped Authentication Portal -->
   <main class="auth-wrap" id="auth-view">
     <section class="card auth-card">
-      <p class="eyebrow">Role-Based Operations Console</p>
+      <div class="auth-strip">GOVERNMENT DISASTER RESPONSE PORTAL</div>
       <h1 id="auth-title">Sign in to ResQFlow</h1>
-      <p class="muted small">Demo accounts: <code>admin</code> / <code>admin123</code> · <code>v101</code>–<code>v120</code> / <code>1234</code> · <code>user1</code>–<code>user5</code> / <code>1234</code></p>
+      <p class="muted small mb-12" id="auth-subtitle">Select your access role to open your dedicated workspace.</p>
+
+      <div class="role-tabs" id="login-role-tabs" role="tablist">
+        <button type="button" class="role-tab active" data-login-role="user">Citizen</button>
+        <button type="button" class="role-tab" data-login-role="volunteer">Responder</button>
+        <button type="button" class="role-tab" data-login-role="admin">Admin / EOC</button>
+      </div>
+
+      <div class="callout small mb-12" id="role-hint"></div>
+
       <form id="auth-form">
-        <div class="fg"><label for="auth-user">Username</label><input id="auth-user" required autocomplete="username" placeholder="Enter username"></div>
-        <div class="fg"><label for="auth-pass">Password</label><input id="auth-pass" type="password" required autocomplete="current-password" placeholder="Enter password"></div>
-        <button type="submit" class="btn btn-primary btn-block" id="auth-submit">Sign In</button>
+        <div class="fg hidden" id="reg-name-group">
+          <label for="auth-fullname">Full Name</label>
+          <input id="auth-fullname" placeholder="e.g. Aarav Sharma" maxlength="80">
+        </div>
+        <div class="fg hidden" id="reg-phone-group">
+          <label for="auth-phone">Contact Number (optional)</label>
+          <input id="auth-phone" placeholder="e.g. 9876543210" maxlength="20">
+        </div>
+        <div class="fg">
+          <label for="auth-user">Username</label>
+          <input id="auth-user" required autocomplete="username" placeholder="Enter username">
+        </div>
+        <div class="fg">
+          <label for="auth-pass">Password</label>
+          <div class="pw-wrap">
+            <input id="auth-pass" type="password" required autocomplete="current-password" placeholder="Enter password">
+            <button type="button" class="pw-toggle" id="pw-toggle-btn" aria-label="Show password">Show</button>
+          </div>
+        </div>
+        <button type="submit" class="btn btn-primary btn-block" id="auth-submit">Sign In as Citizen</button>
         <p class="msg" id="auth-msg"></p>
       </form>
-      <div class="auth-switch">
-        <button type="button" class="link-btn" id="auth-toggle-btn">New citizen? Create an account</button>
+      <div class="auth-switch" id="auth-switch-wrap">
+        <button type="button" class="link-btn" id="auth-toggle-btn">New citizen? Register an account</button>
       </div>
+      <p class="small muted text-center mt-12">Protected by salted PBKDF2 hashing, role isolation &amp; audit logging. No file or photo uploads collected.</p>
     </section>
   </main>
 
-  <!-- Authenticated App -->
+  <!-- Authenticated Role-Scoped Workspace -->
   <div class="app-wrap hidden" id="app-view">
-    <nav class="tab-nav">
-      <button type="button" class="tab-btn active" data-panel="disasters">Incidents</button>
-      <button type="button" class="tab-btn" data-panel="map">Live Map</button>
-      <button type="button" class="tab-btn" data-panel="algo">DAA Algorithms</button>
-      <button type="button" class="tab-btn hidden" id="tab-report" data-panel="report">Report Incident</button>
-      <button type="button" class="tab-btn hidden" id="tab-volunteer" data-panel="volunteer">Mission Hub</button>
-      <button type="button" class="tab-btn hidden" id="tab-admin" data-panel="admin">Admin Dispatch</button>
-    </nav>
+    <nav class="tab-nav" id="main-nav"></nav>
 
     <main class="container">
-      <!-- KPI Strip -->
-      <section class="kpi-grid" id="kpi-strip"></section>
+      <!-- Active Public Alert Banner (shown to Citizens & Responders when Critical/Warning exists) -->
+      <div id="alert-banner" class="hidden mb-12"></div>
 
-      <!-- Incidents -->
-      <section class="panel active" id="panel-disasters">
-        <div class="row-between mb-12">
-          <div>
-            <h2>Incident Queue (Max-Heap Priority Order)</h2>
-            <p class="muted small">Ordered by Emergency flag &gt; Severity (1–10) &gt; Report time. Persisted in SQLite.</p>
+      <!-- ===================== CITIZEN PANELS ===================== -->
+      <section class="panel" id="panel-c-report">
+        <div class="two-col-asym">
+          <div class="card">
+            <p class="eyebrow">Citizen Emergency Portal</p>
+            <h2>Submit an Emergency Report</h2>
+            <p class="muted small mb-12">Provide clear details so the District Emergency Operations Center can verify and dispatch the nearest qualified unit. For immediate danger, call <strong>112</strong>.</p>
+            <form id="c-report-form">
+              <div class="two-col-tight">
+                <div class="fg"><label for="cr-type">Emergency Type</label><select id="cr-type" required></select></div>
+                <div class="fg"><label for="cr-loc">Affected Sector</label><select id="cr-loc" required></select></div>
+              </div>
+              <div class="two-col-tight">
+                <div class="fg"><label for="cr-sev">Severity Level (1 Low – 10 Critical)</label><input id="cr-sev" type="number" min="1" max="10" value="7" required></div>
+                <div class="fg"><label for="cr-people">Estimated People Affected</label><input id="cr-people" type="number" min="0" max="50000" value="2" required></div>
+              </div>
+              <div class="fg"><label for="cr-sup">Urgent Relief Needed (optional, comma-separated)</label><input id="cr-sup" placeholder="Water, First Aid, Stretchers, Blankets"></div>
+              <div class="fg"><label for="cr-desc">Situation Details (text only — no photos required)</label><textarea id="cr-desc" rows="3" required minlength="5" placeholder="Describe landmark, hazard, and access conditions..."></textarea></div>
+              <label class="inline-chk mb-12"><input type="checkbox" id="cr-emg"> Life-threatening emergency (priority 15-min SLA escalation)</label>
+              <button type="submit" class="btn btn-primary btn-block">Submit Official Report</button>
+              <p class="msg" id="cr-msg"></p>
+            </form>
           </div>
-          <button type="button" class="btn btn-secondary btn-sm" id="refresh-disasters-btn">Refresh</button>
+          <div class="card">
+            <h3>What Happens Next</h3>
+            <ol class="step-guide">
+              <li><strong>Tracking Code Issued</strong> — Every report receives a unique ID (<code>DDN-YYYY-XXXX</code>) stored in the DEOC database.</li>
+              <li><strong>Triage &amp; Verification</strong> — Duty officers verify severity and SLA target (15 min Critical, 30 min High, 60 min Standard).</li>
+              <li><strong>Nearest Safe Dispatch</strong> — Qualified responders are routed along open roads avoiding closures.</li>
+              <li><strong>Live Progress Tracking</strong> — Follow every status milestone under <em>My Reports</em>.</li>
+            </ol>
+            <hr class="sep">
+            <h3>Emergency Helplines</h3>
+            <div class="helpline-grid">
+              <div><strong>112</strong><small>National Emergency</small></div>
+              <div><strong>1077</strong><small>Dehradun DEOC</small></div>
+              <div><strong>108</strong><small>Ambulance Service</small></div>
+              <div><strong>101</strong><small>Fire &amp; Rescue</small></div>
+            </div>
+          </div>
         </div>
-        <div id="disaster-list"></div>
       </section>
 
-      <!-- Live Map -->
-      <section class="panel" id="panel-map">
+      <section class="panel" id="panel-c-reports">
         <div class="row-between mb-12">
           <div>
-            <h2>Dehradun Road Network &amp; Live Overlays</h2>
-            <p class="muted small">Click any road as Admin to toggle blockage. Overlay Kruskal's MST backbone or Tarjan critical bridges.</p>
+            <h2>My Emergency Reports</h2>
+            <p class="muted small">Showing only reports submitted by your account with verified response milestones.</p>
+          </div>
+          <button type="button" class="btn btn-secondary btn-sm" id="c-refresh-reports">Refresh Status</button>
+        </div>
+        <div id="c-report-list"></div>
+      </section>
+
+      <section class="panel" id="panel-c-shelters">
+        <div class="row-between mb-12">
+          <div>
+            <h2>Safe Relief Shelters &amp; Hospitals</h2>
+            <p class="muted small">Ranked by shortest safe road distance from your sector, avoiding active road closures.</p>
           </div>
           <div class="row-gap">
+            <select id="c-shelter-origin" style="width:190px;"></select>
+            <button type="button" class="btn btn-primary btn-sm" id="c-find-shelters">Find Nearest</button>
+          </div>
+        </div>
+        <div id="c-shelter-list" class="card-grid"></div>
+      </section>
+
+      <section class="panel" id="panel-c-alerts">
+        <div class="two-col">
+          <div class="card">
+            <h2>Active Public Safety Advisories</h2>
+            <div id="c-alert-list"></div>
+          </div>
+          <div class="card">
+            <h2>Current Road Closures</h2>
+            <div id="c-road-list"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ===================== RESPONDER PANELS ===================== -->
+      <section class="panel" id="panel-v-mission">
+        <div id="v-mission-content"></div>
+      </section>
+
+      <section class="panel" id="panel-v-shelters">
+        <div class="row-between mb-12">
+          <div>
+            <h2>Referral Hospitals &amp; Relief Shelters</h2>
+            <p class="muted small">Live bed availability across Dehradun emergency facilities.</p>
+          </div>
+          <div class="row-gap">
+            <select id="v-shelter-origin" style="width:190px;"></select>
+            <button type="button" class="btn btn-primary btn-sm" id="v-find-shelters">Sort by Route</button>
+          </div>
+        </div>
+        <div id="v-shelter-list" class="card-grid"></div>
+      </section>
+
+      <section class="panel" id="panel-v-alerts">
+        <div class="two-col">
+          <div class="card">
+            <h2>Active Operational Advisories</h2>
+            <div id="v-alert-list"></div>
+          </div>
+          <div class="card">
+            <h2>Blocked Roads (Tactical Caution)</h2>
+            <div id="v-road-list"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ===================== ADMIN / EOC PANELS ===================== -->
+      <section class="panel" id="panel-a-overview">
+        <div class="row-between mb-12">
+          <div>
+            <p class="eyebrow">Emergency Operations Center</p>
+            <h2>District Command Overview</h2>
+          </div>
+          <div class="row-gap">
+            <a class="btn btn-soft btn-sm" id="a-export-csv" href="/api/admin/export-csv">Export CSV SitRep</a>
+            <button type="button" class="btn btn-secondary btn-sm" id="a-refresh-all">Refresh Data</button>
+          </div>
+        </div>
+        <section class="kpi-grid" id="a-kpi-strip"></section>
+        <div class="three-col mt-12">
+          <div class="card"><h3>Incidents by Type</h3><div id="chart-by-type"></div></div>
+          <div class="card"><h3>Pipeline Status</h3><div id="chart-by-status"></div></div>
+          <div class="card"><h3>Shelter Bed Occupancy</h3><div id="chart-shelters"></div></div>
+        </div>
+        <div class="card mt-12">
+          <h3>Recent Audit Activity</h3>
+          <div id="a-recent-audit"></div>
+        </div>
+      </section>
+
+      <section class="panel" id="panel-a-dispatch">
+        <div class="two-col mb-12">
+          <div class="card">
+            <h3>Assign Responders (Manual or Smart Dijkstra + Skill)</h3>
+            <div class="fg"><label for="a-dis">Active Incident</label><select id="a-dis"></select></div>
+            <div class="fg"><label for="a-vol">Available Responder (manual)</label><select id="a-vol"></select></div>
+            <div class="fg"><label for="a-msg">Dispatch Instructions</label><input id="a-msg" placeholder="Proceed via recommended safe corridor"></div>
+            <div class="row-gap">
+              <button type="button" class="btn btn-primary btn-sm" id="btn-smart-assign">Smart Auto-Assign</button>
+              <button type="button" class="btn btn-secondary btn-sm" id="btn-manual-assign">Assign Selected</button>
+            </div>
+            <p class="msg" id="a-assign-msg"></p>
+          </div>
+          <div class="card">
+            <h3>Close / Resolve Incident</h3>
+            <div class="fg"><label for="a-res-dis">Active Incident</label><select id="a-res-dis"></select></div>
+            <div class="fg"><label for="a-closure-notes">Official Closure Notes</label><input id="a-closure-notes" placeholder="Area secured; affected citizens evacuated to relief camp."></div>
+            <button type="button" class="btn btn-success btn-sm" id="btn-resolve">Mark Resolved &amp; Release Team</button>
+            <p class="msg" id="a-res-msg"></p>
+          </div>
+        </div>
+        <div class="row-between mb-12">
+          <h2>Incident Queue (Max-Heap Priority Order)</h2>
+          <span class="small muted">Sorted: Emergency &gt; Severity &gt; Report Age · Red badge indicates SLA breach</span>
+        </div>
+        <div id="a-disaster-list"></div>
+        <div class="card mt-12">
+          <h3>Responder Force Roster (20 Personnel)</h3>
+          <div class="vol-grid" id="a-vol-roster"></div>
+        </div>
+      </section>
+
+      <section class="panel" id="panel-a-map">
+        <div class="row-between mb-12">
+          <div>
+            <h2>Dehradun GIS Command Map</h2>
+            <p class="muted small">Click any road edge to close/reopen it. Toggle Kruskal MST backbone or Tarjan critical bridges.</p>
+          </div>
+          <div class="row-gap">
+            <label class="inline-chk"><input type="checkbox" id="chk-shelters" checked> Shelters</label>
             <label class="inline-chk"><input type="checkbox" id="chk-mst"> Kruskal MST</label>
             <label class="inline-chk"><input type="checkbox" id="chk-bridges" checked> Critical Bridges</label>
-            <button type="button" class="btn btn-secondary btn-sm" id="refresh-map-btn">Refresh</button>
+            <button type="button" class="btn btn-secondary btn-sm" id="a-refresh-map">Refresh</button>
           </div>
         </div>
         <div class="legend mb-12">
           <span><i style="background:#dc2626"></i>Active Incident</span>
           <span><i style="background:#2563eb"></i>Available Responder</span>
+          <span><i style="background:#0f766e"></i>Shelter / Hospital</span>
           <span><i style="background:#d97706"></i>Deployed / Critical Bridge</span>
-          <span><i style="background:#059669"></i>Kruskal MST Backbone</span>
-          <span><i style="background:#94a3b8"></i>Road (dashed red = blocked)</span>
+          <span><i style="background:#059669"></i>Kruskal MST</span>
         </div>
         <div id="main-map" class="map-box"></div>
       </section>
 
-      <!-- DAA Algorithms -->
-      <section class="panel" id="panel-algo">
+      <section class="panel" id="panel-a-ops">
         <div class="two-col">
-          <!-- Dijkstra vs A* -->
+          <div class="card">
+            <h3>Broadcast Public Emergency Advisory</h3>
+            <form id="a-alert-form">
+              <div class="fg"><label for="al-title">Headline</label><input id="al-title" required maxlength="120" placeholder="e.g. Heavy Rain Alert — Jakhan &amp; Rajpur"></div>
+              <div class="two-col-tight">
+                <div class="fg"><label for="al-sev">Severity</label><select id="al-sev"><option>Info</option><option selected>Warning</option><option>Critical</option></select></div>
+                <div class="fg"><label for="al-target">Target Sector</label><select id="al-target"></select></div>
+              </div>
+              <div class="fg"><label for="al-msg">Advisory Text</label><textarea id="al-msg" rows="2" required maxlength="500" placeholder="Clear instruction for citizens and responders..."></textarea></div>
+              <button type="submit" class="btn btn-primary btn-sm">Broadcast Advisory</button>
+              <p class="msg" id="al-out-msg"></p>
+            </form>
+            <hr class="sep">
+            <h3>Advisory History</h3>
+            <div id="a-alert-list"></div>
+          </div>
+
+          <div class="card">
+            <h3>Road Closure Control</h3>
+            <div class="fg"><label for="a-road">Road Segment</label><select id="a-road"></select></div>
+            <div class="fg"><label for="a-road-reason">Closure Reason</label><input id="a-road-reason" placeholder="Waterlogging / landslide debris / bridge inspection"></div>
+            <div class="row-gap mb-12">
+              <button type="button" class="btn btn-danger btn-sm" id="btn-block-road">Close Road</button>
+              <button type="button" class="btn btn-secondary btn-sm" id="btn-unblock-road">Reopen Road</button>
+            </div>
+            <p class="msg" id="a-road-msg"></p>
+            <hr class="sep">
+            <h3>Shelter &amp; Hospital Capacity Manager</h3>
+            <div id="a-shelter-mgr"></div>
+          </div>
+        </div>
+      </section>
+
+      <section class="panel" id="panel-a-algo">
+        <div class="two-col">
           <div class="card">
             <h3>Dijkstra vs A* Search (Haversine Heuristic)</h3>
-            <p class="muted small">Compare optimal shortest-path cost, ETA, and nodes explored on the live road network (respects blocked roads).</p>
+            <p class="muted small">Compare shortest-path distance, ETA, and nodes explored on the live graph.</p>
             <div class="two-col-tight">
               <div class="fg"><label for="cmp-from">From</label><select id="cmp-from"></select></div>
               <div class="fg"><label for="cmp-to">To</label><select id="cmp-to"></select></div>
             </div>
-            <div class="row-gap mb-12">
-              <button type="button" class="btn btn-primary btn-sm" id="btn-compare-route">Compare &amp; Plot Route</button>
-            </div>
+            <button type="button" class="btn btn-primary btn-sm mb-12" id="btn-compare-route">Compare &amp; Plot Route</button>
             <div id="cmp-out" class="small muted"></div>
           </div>
-
-          <!-- 0/1 Knapsack DP vs Greedy -->
           <div class="card">
             <h3>0/1 Knapsack DP vs Greedy Ratio</h3>
-            <p class="muted small">Skill-matched responder optimization under budget, proving DP optimality vs greedy value/cost ratio.</p>
+            <p class="muted small">Optimal responder &amp; supply selection under budget vs greedy heuristic.</p>
             <div class="two-col-tight">
               <div class="fg"><label for="ks-dis">Incident</label><select id="ks-dis"></select></div>
               <div class="fg"><label for="ks-budget">Budget Override</label><input id="ks-budget" type="number" min="1" max="60" placeholder="Auto by type"></div>
@@ -118,19 +330,15 @@
             <button type="button" class="btn btn-primary btn-sm mb-12" id="btn-run-ks">Run DP vs Greedy</button>
             <div id="ks-out" class="small muted"></div>
           </div>
-
-          <!-- Kruskal MST -->
           <div class="card">
-            <h3>Kruskal's Minimum Spanning Tree (Union-Find)</h3>
-            <p class="muted small">Computes minimum total road distance needed to keep all reachable city sectors connected.</p>
+            <h3>Kruskal's Minimum Spanning Tree</h3>
+            <p class="muted small">Minimum road backbone keeping all reachable sectors connected.</p>
             <button type="button" class="btn btn-soft btn-sm mb-12" id="btn-run-mst">Compute MST Backbone</button>
             <div id="mst-out" class="small muted"></div>
           </div>
-
-          <!-- Union-Find & Tarjan Bridges -->
           <div class="card">
             <h3>Union-Find Connectivity &amp; Tarjan Bridges</h3>
-            <p class="muted small">Check connected components and identify single-point-of-failure roads under current disruptions.</p>
+            <p class="muted small">Identify connected components and single-point-of-failure corridors.</p>
             <button type="button" class="btn btn-soft btn-sm mb-12" id="btn-run-uf">Check Network Connectivity</button>
             <div id="uf-out" class="small muted"></div>
           </div>
@@ -141,69 +349,69 @@
         </div>
       </section>
 
-      <!-- Report Incident (user / admin) -->
-      <section class="panel" id="panel-report">
-        <div class="card" style="max-width:720px;">
-          <h2>Report New Incident</h2>
-          <form id="report-form">
-            <div class="two-col-tight">
-              <div class="fg"><label for="r-type">Incident Type</label><select id="r-type" required></select></div>
-              <div class="fg"><label for="r-loc">Location</label><select id="r-loc" required></select></div>
-            </div>
-            <div class="two-col-tight">
-              <div class="fg"><label for="r-sev">Severity (1–10)</label><input id="r-sev" type="number" min="1" max="10" value="7" required></div>
-              <div class="fg"><label for="r-vol">Responders Needed</label><input id="r-vol" type="number" min="1" max="20" value="2" required></div>
-            </div>
-            <div class="fg"><label for="r-sup">Supplies Needed (comma-separated)</label><input id="r-sup" placeholder="Water, First Aid, Ropes"></div>
-            <div class="fg"><label for="r-desc">Description</label><textarea id="r-desc" rows="3" placeholder="Describe the situation..."></textarea></div>
-            <label class="inline-chk mb-12"><input type="checkbox" id="r-emg"> Mark as CRITICAL EMERGENCY (jumps priority heap)</label>
-            <button type="submit" class="btn btn-primary btn-block">Submit Incident Report</button>
-            <p class="msg" id="report-msg"></p>
-          </form>
+      <section class="panel" id="panel-a-system">
+        <div class="card mb-12">
+          <p class="eyebrow">Government-Grade System Design</p>
+          <h2>Architecture &amp; Data Flow</h2>
+          <svg viewBox="0 0 920 190" class="arch-svg" aria-label="ResQFlow System Architecture">
+            <rect x="10" y="30" width="160" height="125" rx="8" fill="#eff6ff" stroke="#93c5fd"/>
+            <text x="90" y="54" text-anchor="middle" font-size="11.5" font-weight="700" fill="#1e3a8a">ROLE-SCOPED CLIENTS</text>
+            <rect x="24" y="68" width="132" height="22" rx="4" fill="#fff" stroke="#cbd5e1"/><text x="90" y="83" text-anchor="middle" font-size="11" fill="#0f172a">Citizen Portal</text>
+            <rect x="24" y="96" width="132" height="22" rx="4" fill="#fff" stroke="#cbd5e1"/><text x="90" y="111" text-anchor="middle" font-size="11" fill="#0f172a">Responder Console</text>
+            <rect x="24" y="124" width="132" height="22" rx="4" fill="#fff" stroke="#cbd5e1"/><text x="90" y="139" text-anchor="middle" font-size="11" fill="#0f172a">EOC Admin Command</text>
+
+            <line x1="170" y1="92" x2="210" y2="92" stroke="#64748b" stroke-width="2" marker-end="url(#arr)"/>
+            <defs><marker id="arr" markerWidth="8" markerHeight="8" refX="6" refY="3" orient="auto"><path d="M0,0 L0,6 L6,3 z" fill="#64748b"/></marker></defs>
+
+            <rect x="212" y="30" width="180" height="125" rx="8" fill="#f8fafc" stroke="#94a3b8"/>
+            <text x="302" y="54" text-anchor="middle" font-size="11.5" font-weight="700" fill="#0f172a">SECURITY &amp; RBAC LAYER</text>
+            <text x="302" y="78" text-anchor="middle" font-size="10.5" fill="#334155">PBKDF2 Password Hashing</text>
+            <text x="302" y="96" text-anchor="middle" font-size="10.5" fill="#334155">@role_required API Guards</text>
+            <text x="302" y="114" text-anchor="middle" font-size="10.5" fill="#334155">Rate Limiter (8 / 60s)</text>
+            <text x="302" y="132" text-anchor="middle" font-size="10.5" fill="#334155">CSP · XSS · CSV Guard</text>
+
+            <line x1="392" y1="92" x2="432" y2="92" stroke="#64748b" stroke-width="2" marker-end="url(#arr)"/>
+
+            <rect x="434" y="30" width="215" height="125" rx="8" fill="#ecfdf5" stroke="#6ee7b7"/>
+            <text x="541" y="54" text-anchor="middle" font-size="11.5" font-weight="700" fill="#065f46">FLASK + DAA ENGINE TIER</text>
+            <text x="541" y="76" text-anchor="middle" font-size="10.5" fill="#064e3b">Max-Heap Triage + SLA Engine</text>
+            <text x="541" y="94" text-anchor="middle" font-size="10.5" fill="#064e3b">Dijkstra / A* Safe Routing</text>
+            <text x="541" y="112" text-anchor="middle" font-size="10.5" fill="#064e3b">0/1 Knapsack DP Optimization</text>
+            <text x="541" y="130" text-anchor="middle" font-size="10.5" fill="#064e3b">Kruskal MST · Tarjan · Union-Find</text>
+
+            <line x1="649" y1="92" x2="689" y2="92" stroke="#64748b" stroke-width="2" marker-end="url(#arr)"/>
+
+            <rect x="691" y="30" width="215" height="125" rx="8" fill="#fffbeb" stroke="#fcd34d"/>
+            <text x="798" y="54" text-anchor="middle" font-size="11.5" font-weight="700" fill="#92400e">RELATIONAL DATABASE</text>
+            <text x="798" y="76" text-anchor="middle" font-size="10.5" fill="#78350f">SQLite 3 WAL (PG-Ready DDL)</text>
+            <text x="798" y="94" text-anchor="middle" font-size="10.5" fill="#78350f">10 Tables · FKs · Indexes</text>
+            <text x="798" y="112" text-anchor="middle" font-size="10.5" fill="#78350f">Incident Timeline &amp; Shelters</text>
+            <text x="798" y="130" text-anchor="middle" font-size="10.5" fill="#78350f">Immutable Audit Ledger</text>
+          </svg>
         </div>
-      </section>
-
-      <!-- Volunteer Mission Hub -->
-      <section class="panel" id="panel-volunteer">
-        <div id="vol-mission-box"></div>
-      </section>
-
-      <!-- Admin Dispatch -->
-      <section class="panel" id="panel-admin">
-        <div class="two-col">
+        <div class="two-col mb-12">
+          <div class="card"><h3>Live Database Schema (10 Normalized Tables)</h3><div id="sys-tables"></div></div>
           <div class="card">
-            <h3>Assign Responders (Manual or Smart Dijkstra+Skill)</h3>
-            <div class="fg"><label for="a-dis">Active Incident</label><select id="a-dis"></select></div>
-            <div class="fg"><label for="a-vol">Available Volunteer (manual)</label><select id="a-vol"></select></div>
-            <div class="fg"><label for="a-msg">Deployment Instructions</label><input id="a-msg" placeholder="Proceed via shortest safe route"></div>
-            <div class="row-gap">
-              <button type="button" class="btn btn-primary btn-sm" id="btn-smart-assign">Smart Auto-Assign (Nearest + Skill)</button>
-              <button type="button" class="btn btn-secondary btn-sm" id="btn-manual-assign">Assign Selected</button>
-            </div>
-            <p class="msg" id="a-assign-msg"></p>
-          </div>
-          <div class="card">
-            <h3>Resolve Incident &amp; Simulate Road Disruption</h3>
-            <div class="fg"><label for="a-res-dis">Incident to Resolve</label><select id="a-res-dis"></select></div>
-            <button type="button" class="btn btn-success btn-sm mb-12" id="btn-resolve">Mark Resolved &amp; Release Team</button>
+            <h3>SLA Escalation Matrix &amp; Security Controls</h3>
+            <div id="sys-sla"></div>
             <hr class="sep">
-            <div class="fg"><label for="a-road">Road Edge</label><select id="a-road"></select></div>
-            <div class="row-gap">
-              <button type="button" class="btn btn-danger btn-sm" id="btn-block-road">Block Road</button>
-              <button type="button" class="btn btn-secondary btn-sm" id="btn-unblock-road">Restore Road</button>
-            </div>
-            <p class="msg" id="a-ops-msg"></p>
+            <h3>Hardening Controls</h3>
+            <ul class="small clean-list" id="sys-sec"></ul>
           </div>
         </div>
-        <div class="card mt-12">
-          <h3>Responder Roster (20 Personnel)</h3>
-          <div class="vol-grid" id="vol-roster"></div>
+        <div class="card mb-12"><h3>Algorithm Complexity Reference</h3><div id="sys-algos"></div></div>
+        <div class="card">
+          <div class="row-between mb-12">
+            <h3>Immutable Audit Ledger (Latest 100 Events)</h3>
+            <button type="button" class="btn btn-secondary btn-sm" id="a-refresh-audit">Refresh Log</button>
+          </div>
+          <div class="table-scroll"><div id="a-audit-table"></div></div>
         </div>
       </section>
     </main>
   </div>
 
   <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
-  <script src="script.js"></script>
+  <script src="script.js?v=3.0"></script>
 </body>
 </html>
